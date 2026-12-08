@@ -8,11 +8,11 @@
     "nativeMessaging",
     "tabs",
     "tabGroups",
+    "debugger",
     "scripting",
-    "activeTab",
     "storage"
   ],
-  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "dist/background.js",
     "type": "module"

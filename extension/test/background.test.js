@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+const origin = "https://app.example.com";
+const otherOrigin = "https://other.example.net";
+const state = {
+  state: "waiting_for_human", handoff_id: "one", reason: "login", instructions: "Sign in",
+};
+
 function event() {
   const listeners = [];
   return {
@@ -11,148 +17,373 @@ function event() {
   };
 }
 
-test("agent tabs, lent tabs, document binding and human handoff", async () => {
-  const origin = "https://app.example.com";
+function tick() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+let fixtureId = 0;
+async function fixture({ grants = [], resolveOrigin = (url) => new URL(url).origin } = {}) {
   const events = [];
-  const commands = new Map();
-  const groups = [];
-  const injected = [];
-  const removed = [];
-  const captures = [];
-  const tabs = new Map([
-    [2, { id: 2, windowId: 1, active: true, url: `${origin}/account`, status: "complete", doc: "user" }],
-    [3, { id: 3, windowId: 1, active: false, url: "https://private.example.net", status: "complete", doc: "private" }],
-  ]);
+  const requests = [];
+  const operations = [];
+  const replies = new Map();
+  const attached = new Set();
+  const tabs = new Map();
   const runtimeMessage = event();
+  const tabUpdated = event();
+  const tabCreated = event();
+  const tabRemoved = event();
+  const debuggerEvent = event();
+  const debuggerDetached = event();
+  const hooks = {};
+  let stored = grants;
+  let nextTab = 40;
+
+  function add(id, url, options) {
+    const tab = {
+      id, windowId: 1, active: false, url, status: "complete", loader: "document-1", ...options,
+    };
+    tabs.set(id, tab);
+    tabCreated.fire({ ...tab });
+    return tab;
+  }
+
+  add(2, origin + "/account", { active: true });
+  add(3, otherOrigin);
+
   const port = {
     onDisconnect: event(), onMessage: event(),
     postMessage(frame) {
-      if (frame.type === "event") events.push(frame.event);
+      if (frame.type === "event") {
+        const snapshot = JSON.parse(JSON.stringify(frame.event));
+        events.push(snapshot);
+        operations.push([snapshot.kind, snapshot.tab_id]);
+      }
       if (frame.type === "response") {
-        commands.get(frame.id)?.(frame);
-        commands.delete(frame.id);
+        replies.get(frame.id)(frame);
+        replies.delete(frame.id);
       }
       if (frame.type === "request") {
+        requests.push(frame);
         assert.equal(frame.method, "validate.url");
-        const url = new URL(frame.params.url);
-        const reply = url.origin === origin ?
-          { type: "response", id: frame.id, ok: true, result: url.origin } :
+        const result = resolveOrigin(frame.params.url);
+        const response = result ?
+          { type: "response", id: frame.id, ok: true, result } :
           { type: "response", id: frame.id, ok: false, error: { code: "policy_denied" } };
-        queueMicrotask(() => this.onMessage.fire(reply));
+        queueMicrotask(() => this.onMessage.fire(response));
       }
     },
   };
-  const tabUpdated = event();
-  const tabActivated = event();
 
   globalThis.chrome = {
     runtime: {
       id: "test", onStartup: event(), onInstalled: event(), onMessage: runtimeMessage,
       connectNative(name) { assert.equal(name, "dev.octoii.browser"); return port; },
-      getURL(path) { return `chrome-extension://test/${path}`; },
+      getURL(path) { return "chrome-extension://test/" + path; },
     },
-    storage: { local: { async get() { return { allowed_origins: [origin] }; }, async set() {} } },
-    permissions: { onRemoved: event(), async contains() { return true; } },
-    windows: { onFocusChanged: event(), async get() { return { focused: true }; }, async update() {} },
+    storage: {
+      local: {
+        async get() { return { allowed_origins: stored }; },
+        async set({ allowed_origins }) { stored = allowed_origins; },
+      },
+    },
+    permissions: { onRemoved: event(), async contains() { return true; }, async remove() {} },
+    windows: {
+      async update(id, { focused }) { operations.push(["window", id, focused]); },
+    },
+    debugger: {
+      onEvent: debuggerEvent,
+      onDetach: debuggerDetached,
+      async attach(target, version) {
+        const { tabId } = target;
+        assert.deepEqual(target, { tabId });
+        assert.equal(version, "1.3");
+        assert.ok(tabs.has(tabId));
+        assert.equal(attached.has(tabId), false);
+        attached.add(tabId);
+        operations.push(["attach", tabId]);
+      },
+      async detach(target) {
+        const { tabId } = target;
+        assert.deepEqual(target, { tabId });
+        assert.equal(attached.delete(tabId), true);
+        operations.push(["detach", tabId]);
+        debuggerDetached.fire(target, "canceled_by_user");
+        await hooks.detach?.();
+      },
+      async sendCommand(target, command, params) {
+        const { tabId } = target;
+        assert.deepEqual(target, { tabId });
+        assert.ok(attached.has(tabId));
+        operations.push(["command", tabId, command, params]);
+        if (command === "Page.getFrameTree") {
+          const { url, loader } = tabs.get(tabId);
+          const parsed = new URL(url);
+          const urlFragment = parsed.hash;
+          parsed.hash = "";
+          return { frameTree: { frame: { id: String(tabId), loaderId: loader, url: parsed.href, urlFragment } } };
+        }
+        return hooks.command ? hooks.command(tabId, command, params) : undefined;
+      },
+    },
     tabGroups: {
       onRemoved: event(),
-      async update(id, properties) { groups.push({ id, ...properties }); },
+      async update(id, properties) { operations.push(["group_style", id, properties]); },
     },
     tabs: {
-      onRemoved: event(), onUpdated: tabUpdated, onActivated: tabActivated,
-      async get(id) { assert.ok(tabs.has(id)); return { ...tabs.get(id) }; },
-      async create(options) {
-        const tab = { id: 41, windowId: 1, active: options.active, url: options.url, status: "complete", doc: "owned" };
-        tabs.set(tab.id, tab);
-        return tab;
+      onRemoved: tabRemoved, onUpdated: tabUpdated, onCreated: tabCreated, onReplaced: event(),
+      async get(id) {
+        if (!tabs.has(id)) throw new Error("Tab closed");
+        return { ...tabs.get(id) };
       },
-      async group() { return 17; },
-      async ungroup() {},
-      async update(id, changes) { Object.assign(tabs.get(id), changes); },
-      async remove(id) { tabs.delete(id); removed.push(id); },
-      async captureVisibleTab() {
-        captures.push("png");
-        tabActivated.fire({ tabId: 3 });
-        tabActivated.fire({ tabId: 2 });
-        return "data:image/png;base64,AAAA";
+      async create(options) {
+        const id = ++nextTab;
+        operations.push(["create", id, options]);
+        return add(id, options.url, options);
+      },
+      async group({ tabIds }) {
+        operations.push(["group", tabIds[0]]);
+        return 17;
+      },
+      async ungroup(id) { operations.push(["ungroup", id]); },
+      async update(id, changes) {
+        const tab = Object.assign(tabs.get(id), changes);
+        operations.push(["update", id, changes]);
+        if (changes.url) tab.url = hooks.redirect ?? new URL(changes.url).href;
+        return { ...tab };
+      },
+      async remove(id) {
+        tabs.delete(id);
+        operations.push(["remove", id]);
+        tabRemoved.fire(id);
       },
     },
     scripting: {
       async executeScript({ target, world, args: [expected, command] }) {
-        assert.equal(world, "ISOLATED");
         const tab = tabs.get(target.tabId);
-        injected.push({ tab: tab.id, doc: tab.doc, command: command.kind });
-        assert.equal(new URL(tab.url).origin, expected);
-        if (target.documentIds) assert.deepEqual(target.documentIds, [tab.doc]);
-        else assert.deepEqual(target.frameIds, [0]);
-        const result = { ok: true, url: tab.url };
-        if (command.kind === "observe") {
-          result.observation = {
-            url: tab.url, title: "Fixture", text: "sample", epoch: command.epoch,
-            a11y: [], text_truncated: false, a11y_truncated: false, screenshot: null,
-          };
-        }
-        return [{ frameId: 0, documentId: tab.doc, result }];
+        assert.equal(world, "ISOLATED");
+        assert.equal(expected, new URL(tab.url).origin);
+        assert.equal(["handoff", "cite", "clear"].includes(command.kind), true);
+        operations.push(["overlay", tab.id, command.kind]);
+        return [{ frameId: 0, documentId: target.documentIds?.[0] ?? tab.loader, result: true }];
       },
     },
   };
 
-  await import("../dist/background.js");
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(events, [{ kind: "extension_hello", version: 1, allowed_origins: [origin] }]);
-  assert.equal(injected.length, 0);
+  await import("../dist/background.js?fixture=" + ++fixtureId);
+  await tick();
+  assert.deepEqual(events, [{ kind: "extension_hello", version: 2, allowed_origins: grants }]);
+  assert.deepEqual(attached, new Set());
 
   let serial = 0;
   function call(method, params) {
     const id = ++serial;
     return new Promise((resolve) => {
-      commands.set(id, resolve);
+      replies.set(id, resolve);
       port.onMessage.fire({ type: "request", id, method, params });
     });
   }
-  function popup(message) {
-    return new Promise((resolve) => runtimeMessage.fire(
-      message, { id: "test", url: "chrome-extension://test/popup.html" }, resolve,
-    ));
+
+  return {
+    add, attached, call, debuggerEvent, events, hooks, operations, requests, tabs,
+    popup(message) {
+      return new Promise((resolve) => runtimeMessage.fire(
+        message, { id: "test", url: "chrome-extension://test/popup.html" }, resolve,
+      ));
+    },
+    open(url = origin, grantedOrigin = origin) {
+      return call("open", { request: { location: "user_browser", url }, origin: grantedOrigin });
+    },
+    cdp(tab_id, command, params = {}) {
+      return call("cdp.call", { tab_id, command, params });
+    },
+    update(id, changes) {
+      const tab = Object.assign(tabs.get(id), changes);
+      tabUpdated.fire(id, changes, { ...tab });
+    },
+    externalDetach(id, reason) {
+      assert.equal(attached.delete(id), true);
+      if (reason === "target_closed") tabs.delete(id);
+      debuggerDetached.fire({ tabId: id }, reason);
+    },
+  };
+}
+
+test("daemon grants allow background open and CDP stays confined to leased tabs and allowed methods", async () => {
+  const f = await fixture();
+  assert.equal((await f.open(otherOrigin)).error.code, "policy_denied");
+  assert.equal((await f.cdp(3, "Page.getFrameTree")).error.code, "tab_not_leased");
+  assert.equal(f.operations.some(([kind]) => kind === "create" || kind === "command"), false);
+
+  f.hooks.redirect = otherOrigin;
+  assert.equal((await f.open()).error.code, "policy_denied");
+  assert.deepEqual(f.attached, new Set());
+  assert.equal(f.tabs.has(41), false);
+  delete f.hooks.redirect;
+
+  const opened = await f.open();
+  assert.deepEqual(opened.result, { tab_id: 42, url: origin + "/", group_id: 17 });
+  assert.equal(f.tabs.get(42).active, false);
+  assert.deepEqual(f.requests, []);
+  assert.ok(f.operations.some(([kind, id, properties]) => kind === "group_style" && id === 17 && properties.collapsed));
+
+  const calls = f.operations.length;
+  for (const method of ["Network.getCookies", "Target.setAutoAttach", "Storage.clearDataForOrigin", "page.enable"]) {
+    assert.equal((await f.cdp(42, method)).error.code, "policy_denied");
   }
+  assert.equal((await f.cdp(42, "Page.navigate", { url: otherOrigin })).error.code, "policy_denied");
+  assert.equal(f.operations.length, calls);
 
-  const opened = await call("open", { location: "user_browser", url: origin });
-  assert.ok(opened.ok);
-  assert.deepEqual(groups, [{ id: 17, collapsed: true, title: "Octoii Agents", color: "blue" }]);
-  assert.equal(tabs.get(41).active, false);
-  assert.equal((await call("observe", { tab_id: 3, request: {} })).error.code, "tab_not_leased");
+  f.hooks.command = (_id, method) => method === "Page.captureScreenshot" ? { data: "a".repeat(5_593_000) } : {};
+  const screenshot = await f.cdp(42, "Page.captureScreenshot");
+  assert.equal(screenshot.result.data.length, 5_593_000);
+  f.hooks.command = (id) => {
+    f.tabs.get(id).loader = "document-2";
+    return { sample: "stale data" };
+  };
+  assert.equal((await f.cdp(42, "Accessibility.getFullAXTree")).error.code, "stale_element_ref");
+  f.hooks.command = (id, _method, { url }) => {
+    Object.assign(f.tabs.get(id), { url, loader: "document-3" });
+    return { loaderId: "document-3" };
+  };
+  assert.deepEqual((await f.cdp(42, "Page.navigate", { url: origin + "/page" })).result, { loaderId: "document-3" });
+  f.hooks.command = (id) => {
+    f.tabs.get(id).url = otherOrigin;
+    return { sample: "out-of-scope document" };
+  };
+  const crossed = await f.cdp(42, "DOM.getDocument");
+  assert.equal(crossed.error.code, "policy_denied");
+  assert.equal(Object.hasOwn(crossed, "result"), false);
+  assert.equal(f.attached.has(42), false);
+  assert.equal(f.operations.some(([kind]) => kind === "overlay"), false);
+});
 
-  assert.ok((await popup({ kind: "lend", tab_id: 2 })).ok);
-  assert.equal(events.at(-1).kind, "tab_lent");
-  assert.ok((await call("observe", { tab_id: 2, request: { include_a11y: true } })).ok);
-  const badCapture = await call("observe", { tab_id: 2, request: { include_screenshot: true, max_screenshot_bytes: 64 } });
-  assert.equal(badCapture.error.code, "stale_element_ref");
-  assert.equal(captures.length, 1);
+test("the relay drops unleased, child-session and raw Network events and projects safe diagnostics", async () => {
+  const f = await fixture();
+  assert.ok((await f.popup({ kind: "lend", tab_id: 2 })).ok);
+  const request = {
+    requestId: "r1", type: "Document", headers: { Authorization: "secret" },
+    request: {
+      url: origin + "/", method: "POST", headers: { Cookie: "secret" },
+      postData: "secret", postDataEntries: [{ bytes: "secret" }],
+    },
+    redirectResponse: {
+      url: origin + "/redirect", status: 302, headers: { "Set-Cookie": "secret" },
+      headersText: "secret", requestHeaders: { Cookie: "secret" }, requestHeadersText: "secret",
+    },
+  };
+  const response = {
+    requestId: "r1", type: "Document",
+    response: { url: origin + "/", status: 200, headers: { "Set-Cookie": "secret" }, requestHeaders: { Cookie: "secret" } },
+  };
+  f.debuggerEvent.fire({ tabId: 3 }, "Network.requestWillBeSent", request);
+  f.debuggerEvent.fire({ tabId: 2, sessionId: "child" }, "Network.requestWillBeSent", request);
+  f.debuggerEvent.fire({ tabId: 2 }, "Network.requestWillBeSentExtraInfo", request);
+  f.debuggerEvent.fire({ tabId: 2 }, "Network.responseReceivedExtraInfo", response);
+  f.debuggerEvent.fire({ tabId: 2 }, "Network.requestWillBeSent", request);
+  f.debuggerEvent.fire({ tabId: 2 }, "Network.responseReceived", response);
+  await tick();
+  assert.deepEqual(f.events.filter(({ kind }) => kind === "cdp_event"), [
+    {
+      kind: "cdp_event", tab_id: 2, method: "Network.requestWillBeSent",
+      params: {
+        requestId: "r1", type: "Document", request: { url: origin + "/", method: "POST" },
+        redirectResponse: { url: origin + "/redirect", status: 302 },
+      },
+    },
+    {
+      kind: "cdp_event", tab_id: 2, method: "Network.responseReceived",
+      params: { requestId: "r1", type: "Document", response: { url: origin + "/", status: 200 } },
+    },
+  ]);
+  assert.equal(request.request.headers.Cookie, "secret");
+});
 
-  const state = { state: "waiting_for_human", handoff_id: "one", reason: "login", instructions: "Sign in" };
-  assert.ok((await call("handoff.begin", { tab_id: 2, state })).ok);
-  assert.equal((await call("act", { tab_id: 2, request: { kind: "back" } })).error.code, "handoff_pending");
-  const lent = tabs.get(2);
-  lent.url = "https://identity.example.net";
-  lent.doc = "identity";
-  tabUpdated.fire(2, { status: "complete", url: lent.url }, lent);
-  assert.equal((await popup({ kind: "continue", tab_id: 2 })).ok, false);
-  assert.equal((await popup({ kind: "status", tab_id: 2 })).result.waiting, true);
-  lent.url = `${origin}/account`;
-  lent.doc = "returned";
-  tabUpdated.fire(2, { status: "complete", url: lent.url }, lent);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.ok((await popup({ kind: "continue", tab_id: 2 })).ok);
-  assert.equal(events.at(-1).resolution, "continue");
-  assert.ok((await popup({ kind: "reclaim", tab_id: 2 })).ok);
-  assert.equal(events.at(-1).kind, "tab_reclaimed");
-  assert.ok(tabs.has(2));
+test("handoff detaches synchronously, blocks in-flight and new commands, and only resumes on the exact origin", async () => {
+  const f = await fixture();
+  assert.ok((await f.popup({ kind: "lend", tab_id: 2 })).ok);
+  assert.equal(f.requests[0].params.scope, "lending");
+  assert.deepEqual(f.attached, new Set([2]));
+  let finishCommand;
+  f.hooks.command = () => new Promise((resolve) => { finishCommand = resolve; });
+  let finishDetach;
+  f.hooks.detach = () => new Promise((resolve) => { finishDetach = resolve; });
+  const pendingCommand = f.cdp(2, "DOM.getDocument");
+  await tick();
 
-  const owned = tabs.get(41);
-  owned.url = "https://other.example.net";
-  tabUpdated.fire(owned.id, { url: owned.url }, owned);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal((await call("observe", { tab_id: 41, request: {} })).error.code, "tab_not_leased");
-  assert.equal(injected.some((request) => request.tab === 3), false);
-  assert.deepEqual(removed, []);
+  const handoff = f.call("handoff.begin", { tab_id: 2, state });
+  assert.equal(f.operations.at(-1)[0], "detach");
+  assert.equal(f.attached.has(2), false);
+  const afterDetach = f.operations.length;
+  f.debuggerEvent.fire({ tabId: 2 }, "Runtime.consoleAPICalled", { args: ["sensitive"] });
+  assert.equal((await f.cdp(2, "Input.insertText", { text: "blocked" })).error.code, "handoff_pending");
+  finishCommand({ sample: "stale command" });
+  assert.equal((await pendingCommand).error.code, "handoff_pending");
+  assert.equal(f.operations.length, afterDetach);
+
+  finishDetach();
+  assert.ok((await handoff).ok);
+  assert.ok(f.operations.find(([kind, , command]) => kind === "overlay" && command === "handoff"));
+  delete f.hooks.detach;
+  f.update(2, { url: origin + ":8443/login", status: "complete" });
+  assert.equal((await f.popup({ kind: "continue", tab_id: 2 })).ok, false);
+  assert.equal(f.attached.has(2), false);
+  assert.equal((await f.popup({ kind: "status", tab_id: 2 })).result.waiting, true);
+
+  f.update(2, { url: origin + "/account", loader: "return", status: "complete" });
+  await tick();
+  assert.ok((await f.popup({ kind: "continue", tab_id: 2 })).ok);
+  assert.equal(f.attached.has(2), true);
+  assert.equal(f.events.at(-1).resolution, "continue");
+  assert.ok(f.operations.findIndex(([kind]) => kind === "handoff_resolved") >
+    f.operations.findLastIndex(([kind]) => kind === "attach"));
+
+  assert.ok((await f.popup({ kind: "reclaim", tab_id: 2 })).ok);
+  assert.equal(f.attached.has(2), false);
+  assert.equal(f.events.at(-1).kind, "tab_reclaimed");
+  assert.ok(f.tabs.has(2));
+});
+
+test("lending denial, cross-origin pending URLs and unauthorized detach all fail closed", async () => {
+  const f = await fixture({ resolveOrigin: (url) => url.startsWith(origin) ? origin : undefined });
+  f.tabs.get(3).active = true;
+  assert.equal((await f.popup({ kind: "lend", tab_id: 3 })).ok, false);
+  assert.deepEqual(f.attached, new Set());
+  assert.ok((await f.popup({ kind: "lend", tab_id: 2 })).ok);
+  f.update(2, { pendingUrl: otherOrigin, status: "loading" });
+  assert.equal(f.attached.has(2), false);
+  assert.equal(f.events.at(-1).kind, "tab_reclaimed");
+  assert.equal((await f.cdp(2, "Page.getFrameTree")).error.code, "tab_not_leased");
+  delete f.tabs.get(2).pendingUrl;
+
+  assert.ok((await f.popup({ kind: "lend", tab_id: 2 })).ok);
+  f.externalDetach(2, "canceled_by_user");
+  assert.equal(f.events.at(-1).kind, "tab_reclaimed");
+  assert.equal((await f.cdp(2, "Page.getFrameTree")).error.code, "tab_not_leased");
+
+  assert.ok((await f.popup({ kind: "lend", tab_id: 2 })).ok);
+  f.externalDetach(2, "target_closed");
+  assert.equal(f.events.at(-1).kind, "tab_closed");
+});
+
+test("only a child ending at the attached opener's exact origin is grouped and adopted", async () => {
+  const f = await fixture();
+  assert.ok((await f.popup({ kind: "lend", tab_id: 2 })).ok);
+  f.add(4, otherOrigin, { openerTabId: 2 });
+  f.add(5, origin + "/unleased-opener", { openerTabId: 3 });
+  f.add(6, origin + "/child", { openerTabId: 2 });
+  await tick();
+  assert.deepEqual(f.attached, new Set([2, 6]));
+  assert.deepEqual(f.events.at(-1), {
+    kind: "tab_adopted", tab_id: 6, opener_id: 2, url: origin + "/child", group_id: 17,
+  });
+  assert.deepEqual(f.operations.filter(([kind, id]) =>
+    id === 6 && ["group", "attach", "tab_adopted"].includes(kind)), [
+    ["group", 6], ["attach", 6], ["tab_adopted", 6],
+  ]);
+  assert.ok((await f.call("handoff.begin", { tab_id: 2, state })).ok);
+  f.add(7, origin + "/handoff-opener", { openerTabId: 2 });
+  await tick();
+  assert.deepEqual(f.attached, new Set([6]));
+  assert.equal(f.operations.some(([, id]) => id === 7), false);
 });

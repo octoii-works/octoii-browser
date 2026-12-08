@@ -1,145 +1,233 @@
-import { driveDocument, type DriverCommand, type DriverResult } from "./content-driver.js";
+import { allowedEvents, allowedMethods, eventParams, record } from "./cdp-policy.js";
 import { NativeLink } from "./native.js";
+import { showOverlay, type OverlayCommand } from "./overlay.js";
 import {
-  BridgeFailure, WIRE, type BrowserAction, type CiteSelection, type Handoff,
-  type Method, type ObserveRequest, type OpenRequest, type PopupCommand,
-  type PopupStatus, type Resolution,
+  BridgeFailure, type BridgeEvent, type CdpCall, type CiteSelection, type Handoff,
+  type Method, type OpenParams, type PopupCommand, type PopupStatus,
 } from "./protocol.js";
 import { GRANTS_KEY, grantedOrigins, httpUrl, permissionPattern, siteOrigin, storedOrigins } from "./site.js";
+
+interface Attachment {
+  started: Promise<void>;
+  attached: boolean;
+  revision: number;
+  frameId?: string;
+}
 
 interface Lease {
   id: number;
   kind: "agent" | "lent";
   origin: string;
-  refs?: number;
+  revoked?: boolean;
+  published?: boolean;
+  grouped?: boolean;
+  attachment?: Attachment;
+  detaching?: Promise<void>;
+  releasing?: Promise<void>;
   handoff?: Handoff;
-  bannerDocument?: string;
-  citeDocument?: string;
-}
-
-interface DocumentRef {
-  id: string;
-  url: string;
+  overlay?: { kind: "handoff" | "cite"; documentId: string };
 }
 
 const leases = new Map<number, Lease>();
 const groups = new Map<number, number>();
-const native = new NativeLink(grantedOrigins, dispatch, disconnect);
-let epoch = 0;
-let activation = 0;
-let opening = Promise.resolve();
+let grouping = Promise.resolve();
+let generation = 0;
+let localGrants: string[] = [];
+const native = new NativeLink(readGrants, dispatch, disconnect);
 
 chrome.runtime.onStartup.addListener(() => native.start());
 chrome.runtime.onInstalled.addListener(() => native.start());
-chrome.tabs.onActivated.addListener(() => { activation++; });
-chrome.windows.onFocusChanged.addListener(() => { activation++; });
 chrome.tabGroups.onRemoved.addListener((group) => {
   if (groups.get(group.windowId) === group.id) groups.delete(group.windowId);
 });
-chrome.tabs.onRemoved.addListener((id) => {
-  if (leases.delete(id) && native.connected) native.event({ kind: "tab_closed", tab_id: id });
-});
+chrome.tabs.onRemoved.addListener(tabClosed);
+chrome.tabs.onReplaced.addListener((_addedId, removedId) => tabClosed(removedId));
+chrome.tabs.onCreated.addListener((tab) => { void adopt(tab).catch(() => {}); });
 chrome.tabs.onUpdated.addListener((id, change, tab) => {
   const lease = leases.get(id);
-  if (!lease) return;
-  if (change.status === "loading" || change.url) {
-    lease.refs = undefined;
-    lease.citeDocument = undefined;
+  if (!lease || lease.revoked) return;
+  if (lease.handoff && !lease.attachment) {
+    if (change.status === "complete") void mountBanner(lease).catch(() => {});
+    return;
   }
-  void trackNavigation(lease, change, tab).catch(() => {});
+  if (change.status === "loading" && lease.overlay?.kind === "cite") lease.overlay = undefined;
+  if (lease.attachment && (change.status === "loading" || change.url)) lease.attachment.revision++;
+  if (outsideOrigin(lease, tab) || (change.url && !matchesOrigin(change.url, lease.origin))) {
+    void retire(lease, "tab_reclaimed").catch(() => {});
+  } else if (change.url && lease.published && !lease.handoff) {
+    publish({ kind: "tab_navigated", tab_id: id, url: change.url });
+  }
 });
-chrome.permissions.onRemoved.addListener(() => {
-  void syncGrants().catch(() => {});
+chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
+  const lease = tabId === undefined ? undefined : leases.get(tabId);
+  if (!lease?.attachment) return;
+  lease.attachment = undefined;
+  void retire(lease, reason === "target_closed" ? "tab_closed" : "tab_reclaimed").catch(() => {});
 });
+chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, value) => {
+  if (tabId === undefined || sessionId !== undefined || !allowedEvents.has(method)) return;
+  const lease = leases.get(tabId);
+  const attachment = lease?.attachment;
+  if (!lease || !attachment?.frameId || lease.revoked || lease.handoff || !lease.published) return;
+  const params = record(value);
+  const frame = record(params.frame);
+  const url = method === "Page.frameNavigated" && !frame.parentId ? frame.url :
+    method === "Page.navigatedWithinDocument" && params.frameId === attachment.frameId ? params.url : undefined;
+  if (url !== undefined) {
+    if (!matchesOrigin(url, lease.origin)) {
+      void retire(lease, "tab_reclaimed").catch(() => {});
+      return;
+    }
+    attachment.revision++;
+    if (method === "Page.frameNavigated" && typeof frame.id === "string") attachment.frameId = frame.id;
+  }
+  void forwardEvent(lease, attachment, method, eventParams(method, params)).catch(() => {});
+});
+chrome.permissions.onRemoved.addListener(() => { void syncGrants().catch(() => {}); });
 chrome.runtime.onMessage.addListener((message: unknown, sender, reply) => {
   if (sender.id !== chrome.runtime.id || !message || typeof message !== "object") return false;
   let task: Promise<unknown>;
   if (sender.url === chrome.runtime.getURL("popup.html")) {
     task = popup(message as PopupCommand);
   } else if (sender.tab?.id !== undefined && sender.frameId === 0 && sender.documentId) {
-    task = contentMessage(sender.tab.id, sender.documentId, message as Record<string, unknown>);
+    task = contentMessage(sender.tab.id, sender.documentId, record(message));
   } else return false;
   void task.then(
     (result) => reply({ ok: true, result }),
-    (error: unknown) => reply({ ok: false, error: error instanceof BridgeFailure ? error.message : "Chromium could not complete the operation" }),
+    (error: unknown) => reply({
+      ok: false, error: error instanceof BridgeFailure ? error.message : "Chromium could not complete the operation",
+    }),
   );
   return true;
 });
 native.start();
 
-function installed(id: number): Lease {
-  const lease = leases.get(id);
-  if (!lease) throw new BridgeFailure({ code: "tab_not_leased" });
-  return lease;
+function publish(event: BridgeEvent): void {
+  if (native.connected) native.event(event);
 }
 
-function active(id: number): Lease {
-  const lease = installed(id);
-  if (lease.handoff) throw new BridgeFailure({ code: "handoff_pending" });
+function installed(id: number): Lease {
+  const lease = leases.get(id);
+  if (!lease || lease.revoked || !lease.published) throw new BridgeFailure({ code: "tab_not_leased" });
   return lease;
 }
 
 function current(lease: Lease): void {
-  if (leases.get(lease.id) !== lease) throw new BridgeFailure({ code: "tab_not_leased" });
+  if (leases.get(lease.id) !== lease || lease.revoked) throw new BridgeFailure({ code: "tab_not_leased" });
+}
+
+function active(lease: Lease): Attachment {
+  current(lease);
+  if (lease.handoff) throw new BridgeFailure({ code: "handoff_pending" });
+  if (!lease.attachment?.frameId) throw new BridgeFailure({ code: "tab_not_leased" });
+  return lease.attachment;
+}
+
+function sameAttachment(lease: Lease, attachment: Attachment): void {
+  current(lease);
+  if (lease.attachment !== attachment) {
+    throw new BridgeFailure({ code: lease.handoff ? "handoff_pending" : "stale_element_ref" });
+  }
+}
+
+function requireConnection(expected: number): void {
+  if (!native.connected || generation !== expected) throw new BridgeFailure({ code: "backend_unavailable" });
 }
 
 async function dispatch(method: Method, params: unknown): Promise<unknown> {
-  if (!params || typeof params !== "object") throw new BridgeFailure({ code: "protocol" });
-  if (method === "open") {
-    const next = opening.then(() => open(params as OpenRequest));
-    opening = next.then(() => {}, () => {});
-    return next;
-  }
-  const { tab_id } = params as { tab_id: number };
-  if (!Number.isSafeInteger(tab_id)) throw new BridgeFailure({ code: "protocol" });
+  const { tab_id } = record(params);
+  if (method === "open") return open(params as OpenParams);
+  if (typeof tab_id !== "number" || !Number.isSafeInteger(tab_id)) throw new BridgeFailure({ code: "protocol" });
+  const lease = installed(tab_id);
   switch (method) {
-    case "observe": return observe(active(tab_id), (params as { request: ObserveRequest }).request);
-    case "act":
-      await act(active(tab_id), (params as { request: BrowserAction }).request);
-      return { value: null };
+    case "cdp.call": return callCdp(lease, params as CdpCall);
     case "handoff.begin":
-      await handoff(active(tab_id), (params as { state: Handoff }).state);
+      await beginHandoff(lease, (params as { state: Handoff }).state);
       return null;
     case "close":
-      await close(installed(tab_id));
+      await close(lease);
       return null;
     case "release":
-      await release(installed(tab_id));
+      await release(lease);
       return null;
     default: throw new BridgeFailure({ code: "protocol" });
   }
 }
 
-async function open(request: OpenRequest): Promise<{ tab_id: number; url: string; group_id: number }> {
-  if (request.location !== "user_browser") throw new BridgeFailure({ code: "protocol" });
-  if (request.viewport) {
-    throw new BridgeFailure({ code: "policy_denied", detail: "Viewport emulation is available in Host" });
+async function open({ request, origin }: OpenParams): Promise<{ tab_id: number; url: string; group_id: number }> {
+  if (request?.location !== "user_browser" || typeof request.url !== "string") {
+    throw new BridgeFailure({ code: "protocol" });
   }
+  const connection = generation;
   const requested = httpUrl(request.url);
-  const expected = await native.validate({ scope: "granted", url: requested.href });
-  if (expected !== requested.origin || !(await grantedOrigins()).includes(expected)) {
-    throw new BridgeFailure({ code: "policy_denied", detail: "Approve this origin in the Octoii popup" });
-  }
+  if (requested.origin !== origin) throw new BridgeFailure({ code: "policy_denied" });
   const tab = await chrome.tabs.create({ url: "about:blank", active: false });
   if (tab.id === undefined) throw new BridgeFailure({ code: "protocol" });
   const id = tab.id;
+  const lease: Lease = { id, kind: "agent", origin };
   try {
-    const group = groups.get(tab.windowId);
-    const groupId = await chrome.tabs.group(group === undefined ?
-      { tabIds: [id], createProperties: { windowId: tab.windowId } } :
-      { tabIds: [id], groupId: group });
-    groups.set(tab.windowId, groupId);
-    await chrome.tabGroups.update(groupId, { title: "Octoii Agents", color: "blue", collapsed: true });
-    if (request.label) await chrome.action.setTitle({ tabId: id, title: `Octoii Browser · ${request.label}` });
+    requireConnection(connection);
+    const groupId = await groupTab(lease, tab.windowId);
+    if (request.label) await chrome.action.setTitle({ tabId: id, title: "Octoii Browser · " + request.label });
+    requireConnection(connection);
     await chrome.tabs.update(id, { url: requested.href });
-    const loaded = await waitForPage(id);
-    const url = httpUrl(loaded.url ?? "");
-    const redirect = await native.validate({ scope: "granted", url: url.href });
-    if (redirect !== expected) throw new BridgeFailure({ code: "policy_denied", detail: "The tab redirected outside its granted origin" });
-    leases.set(id, { id, kind: "agent", origin: expected });
-    return { tab_id: id, url: url.href, group_id: groupId };
+    await waitForPage(id);
+    requireConnection(connection);
+    leases.set(id, lease);
+    const url = await attach(lease);
+    lease.published = true;
+    return { tab_id: id, url, group_id: groupId };
   } catch (error) {
+    await release(lease).catch(() => {});
     await chrome.tabs.remove(id).catch(() => {});
+    throw error;
+  }
+}
+
+async function groupTab(lease: Lease, windowId: number): Promise<number> {
+  const next = grouping.then(async () => {
+    if (lease.revoked) throw new BridgeFailure({ code: "tab_not_leased" });
+    const existing = groups.get(windowId);
+    const groupId = await chrome.tabs.group(existing === undefined ?
+      { tabIds: [lease.id], createProperties: { windowId } } : { tabIds: [lease.id], groupId: existing });
+    groups.set(windowId, groupId);
+    if (lease.revoked) {
+      await chrome.tabs.ungroup(lease.id).catch(() => {});
+      throw new BridgeFailure({ code: "tab_not_leased" });
+    }
+    lease.grouped = true;
+    await chrome.tabGroups.update(groupId, { title: "Octoii Agents", color: "blue", collapsed: true });
+    return groupId;
+  });
+  grouping = next.then(() => {}, () => {});
+  return next;
+}
+
+async function adopt(created: chrome.tabs.Tab): Promise<void> {
+  const id = created.id;
+  const openerId = created.openerTabId;
+  if (id === undefined || openerId === undefined) return;
+  const opener = installed(openerId);
+  const attachment = active(opener);
+  const page = await waitForPage(id);
+  const url = httpUrl(page.url ?? "");
+  if (url.origin !== opener.origin) return;
+  await checkedTab(opener);
+  sameAttachment(opener, attachment);
+  if (leases.has(id)) return;
+
+  const lease: Lease = { id, kind: "agent", origin: opener.origin };
+  leases.set(id, lease);
+  try {
+    const groupId = await groupTab(lease, page.windowId);
+    await checkedTab(opener);
+    sameAttachment(opener, attachment);
+    const adoptedUrl = await attach(lease);
+    sameAttachment(opener, attachment);
+    lease.published = true;
+    native.event({ kind: "tab_adopted", tab_id: id, opener_id: opener.id, url: adoptedUrl, group_id: groupId });
+  } catch (error) {
+    await release(lease);
     throw error;
   }
 }
@@ -154,220 +242,301 @@ async function waitForPage(id: number): Promise<chrome.tabs.Tab> {
   throw new BridgeFailure({ code: "timeout" });
 }
 
-async function checkTab(lease: Lease): Promise<chrome.tabs.Tab> {
-  current(lease);
-  const tab = await chrome.tabs.get(lease.id);
-  if (tab.pendingUrl || !tab.url || httpUrl(tab.url).origin !== lease.origin) {
-    throw new BridgeFailure({ code: "policy_denied", detail: "The tab is navigating or outside its granted origin" });
+function matchesOrigin(raw: unknown, origin: string): boolean {
+  if (typeof raw !== "string") return false;
+  try {
+    return httpUrl(raw).origin === origin;
+  } catch {
+    return false;
   }
-  const origin = await native.validate({ scope: "tab", tab_id: lease.id, url: tab.url });
-  current(lease);
-  if (origin !== lease.origin) throw new BridgeFailure({ code: "policy_denied" });
-  return tab;
 }
 
-async function inject(
-  lease: Lease, command: DriverCommand, documentId?: string,
-): Promise<{ result: Extract<DriverResult, { ok: true }>; document: DocumentRef }> {
+function outsideOrigin(lease: Lease, tab: chrome.tabs.Tab): boolean {
+  return !matchesOrigin(tab.url, lease.origin) ||
+    (tab.pendingUrl !== undefined && !matchesOrigin(tab.pendingUrl, lease.origin));
+}
+
+async function checkedTab(lease: Lease): Promise<chrome.tabs.Tab & { url: string }> {
   current(lease);
+  const tab = await chrome.tabs.get(lease.id);
+  current(lease);
+  if (outsideOrigin(lease, tab)) {
+    if (!lease.handoff || lease.attachment) void retire(lease, "tab_reclaimed").catch(() => {});
+    throw new BridgeFailure({ code: "policy_denied", detail: "The tab is outside its leased origin" });
+  }
+  return tab as chrome.tabs.Tab & { url: string };
+}
+
+async function attach(lease: Lease): Promise<string> {
+  const tab = await checkedTab(lease);
+  if (tab.pendingUrl || lease.attachment || lease.detaching) throw new BridgeFailure({ code: "stale_element_ref" });
+  const target = { tabId: lease.id };
+  const attachment: Attachment = { attached: false, revision: 0, started: chrome.debugger.attach(target, "1.3") };
+  lease.attachment = attachment;
+  try {
+    await attachment.started;
+    attachment.attached = true;
+    sameAttachment(lease, attachment);
+    const document = await frameSnapshot(lease, attachment);
+    const verified = await checkedTab(lease);
+    sameAttachment(lease, attachment);
+    if (verified.pendingUrl || httpUrl(verified.url).href !== document.url) {
+      throw new BridgeFailure({ code: "stale_element_ref" });
+    }
+    attachment.frameId = document.id;
+    return document.url;
+  } catch (error) {
+    if (lease.attachment === attachment) await detach(lease);
+    throw error;
+  }
+}
+
+function detach(lease: Lease): Promise<void> {
+  const attachment = lease.attachment;
+  if (!attachment) return lease.detaching ?? Promise.resolve();
+  // Invalidate all command and event continuations before asking Chrome to detach.
+  lease.attachment = undefined;
+  const target = { tabId: lease.id };
+  const detached = attachment.attached ? chrome.debugger.detach(target) :
+    attachment.started.then(() => chrome.debugger.detach(target), () => {});
+  lease.detaching = detached.finally(() => { lease.detaching = undefined; });
+  return lease.detaching;
+}
+
+async function frameSnapshot(lease: Lease, attachment: Attachment) {
+  sameAttachment(lease, attachment);
+  const result = record(await chrome.debugger.sendCommand({ tabId: lease.id }, "Page.getFrameTree"));
+  sameAttachment(lease, attachment);
+  const frame = record(record(result.frameTree).frame);
+  if (typeof frame.id !== "string" || typeof frame.loaderId !== "string" || typeof frame.url !== "string") {
+    throw new BridgeFailure({ code: "protocol" });
+  }
+  if (!matchesOrigin(frame.url, lease.origin)) {
+    void retire(lease, "tab_reclaimed").catch(() => {});
+    throw new BridgeFailure({ code: "policy_denied", detail: "The debugger document is outside its leased origin" });
+  }
+  const url = httpUrl(frame.url + (typeof frame.urlFragment === "string" ? frame.urlFragment : "")).href;
+  return { id: frame.id, loader: frame.loaderId, url };
+}
+
+async function callCdp(lease: Lease, { command, params }: CdpCall): Promise<object | null> {
+  const attachment = active(lease);
+  if (!allowedMethods.has(command)) throw new BridgeFailure({ code: "policy_denied" });
+  if (!params || typeof params !== "object" || Array.isArray(params)) throw new BridgeFailure({ code: "protocol" });
+  if (command === "Page.navigate") {
+    const url = typeof params.url === "string" && httpUrl(params.url);
+    if (!url || url.origin !== lease.origin || (params.frameId !== undefined && params.frameId !== attachment.frameId)) {
+      throw new BridgeFailure({ code: "policy_denied" });
+    }
+    if (await native.validate({ scope: "tab", tab_id: lease.id, url: url.href }) !== lease.origin) {
+      throw new BridgeFailure({ code: "policy_denied" });
+    }
+  }
+  const tab = await checkedTab(lease);
+  if (tab.pendingUrl) throw new BridgeFailure({ code: "stale_element_ref" });
+  const revision = attachment.revision;
+  const before = await frameSnapshot(lease, attachment);
+  if (attachment.revision !== revision || before.url !== httpUrl(tab.url).href) {
+    throw new BridgeFailure({ code: "stale_element_ref" });
+  }
+  const result = await chrome.debugger.sendCommand({ tabId: lease.id }, command, params);
+  sameAttachment(lease, attachment);
+  await checkedTab(lease);
+  const after = await frameSnapshot(lease, attachment);
+  const verified = await checkedTab(lease);
+  sameAttachment(lease, attachment);
+
+  // A command that triggers navigation can acknowledge a same-origin document
+  // transition. Read results must still belong to the original document.
+  const navigates = command === "Page.navigate" || command === "Page.reload" ||
+    command === "Page.navigateToHistoryEntry" || command.startsWith("Input.") ||
+    command === "Page.handleJavaScriptDialog";
+  const documentChanged = attachment.revision !== revision || verified.pendingUrl || before.id !== after.id ||
+    before.loader !== after.loader || before.url !== after.url || after.url !== httpUrl(verified.url).href;
+  if (!navigates && documentChanged) {
+    throw new BridgeFailure({ code: "stale_element_ref" });
+  }
+  return result ?? null;
+}
+
+async function forwardEvent(lease: Lease, attachment: Attachment, method: string, params: object): Promise<void> {
+  await checkedTab(lease);
+  sameAttachment(lease, attachment);
+  if (!lease.handoff) publish({ kind: "cdp_event", tab_id: lease.id, method, params });
+}
+
+async function inject(lease: Lease, command: OverlayCommand, documentId?: string): Promise<string> {
   const target = documentId ? { tabId: lease.id, documentIds: [documentId] } :
     { tabId: lease.id, frameIds: [0] };
   const [execution] = await chrome.scripting.executeScript({
-    target, world: "ISOLATED", func: driveDocument, args: [lease.origin, command],
+    target, world: "ISOLATED", func: showOverlay, args: [lease.origin, command],
   });
-  current(lease);
-  const result = execution?.result;
-  if (!result || !execution?.documentId || execution.frameId !== 0) {
-    throw new BridgeFailure({ code: "stale_element_ref" });
+  if (!execution?.result || execution.frameId !== 0 || !execution.documentId) {
+    throw new BridgeFailure({ code: "policy_denied", detail: "The overlay requires access to the leased page" });
   }
-  if (!result.ok) throw new BridgeFailure(result.error);
-  return { result, document: { id: execution.documentId, url: result.url } };
-}
-
-async function documentFor(lease: Lease): Promise<DocumentRef> {
-  const tab = await checkTab(lease);
-  const probe = await inject(lease, { kind: "probe" });
-  if (!tab.url || probe.document.url !== new URL(tab.url).href) {
-    throw new BridgeFailure({ code: "stale_element_ref" });
-  }
-  return probe.document;
-}
-
-async function observe(lease: Lease, request: ObserveRequest) {
-  const document = await documentFor(lease);
-  if (lease.handoff) throw new BridgeFailure({ code: "handoff_pending" });
-  const revision = ++epoch;
-  const { result } = await inject(lease, { kind: "observe", epoch: revision, request }, document.id);
-  const observation = result.observation;
-  if (!observation) throw new BridgeFailure({ code: "protocol" });
-  if (request.include_screenshot) {
-    observation.screenshot = await capture(lease, document, request.max_screenshot_bytes);
-  }
-  const after = await documentFor(lease);
-  if (after.id !== document.id || after.url !== document.url || lease.handoff) {
-    throw new BridgeFailure({ code: "stale_element_ref" });
-  }
-  if (request.include_a11y) lease.refs = revision;
-  return observation;
-}
-
-async function capture(lease: Lease, document: DocumentRef, maxBytes: number): Promise<string> {
-  const tab = await checkTab(lease);
-  const generation = activation;
-  if (!tab.active || !(await chrome.windows.get(tab.windowId)).focused) {
-    throw new BridgeFailure({ code: "policy_denied", detail: "Focus the leased tab and open the Octoii popup before capturing" });
-  }
-  const data = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" }).catch(() => {
-    throw new BridgeFailure({ code: "policy_denied", detail: "Open the Octoii popup in the tab to grant capture permission" });
-  });
-  const after = await documentFor(lease);
-  const afterTab = await chrome.tabs.get(lease.id);
-  if (generation !== activation || !afterTab.active || afterTab.windowId !== tab.windowId ||
-    after.id !== document.id || after.url !== document.url) {
-    throw new BridgeFailure({ code: "stale_element_ref", detail: "The visible tab changed during capture" });
-  }
-  const prefix = "data:image/png;base64,";
-  if (!data.startsWith(prefix)) throw new BridgeFailure({ code: "protocol" });
-  const base64 = data.slice(prefix.length);
-  if (base64.length > Math.min(Math.ceil(maxBytes / 3) * 4, WIRE.bridge_max_frame - 65_536)) {
-    throw new BridgeFailure({ code: "payload_too_large" });
-  }
-  return base64;
-}
-
-async function act(lease: Lease, action: BrowserAction): Promise<void> {
-  if (action.kind === "upload" || action.kind === "resize" || action.kind === "dialog" || action.kind === "eval") {
-    throw new BridgeFailure({ code: "policy_denied", detail: "This action is available only in Host" });
-  }
-  const document = await documentFor(lease);
-  if (lease.handoff) throw new BridgeFailure({ code: "handoff_pending" });
-  if (action.kind === "navigate") {
-    const url = httpUrl(action.url);
-    if (url.origin !== lease.origin) throw new BridgeFailure({ code: "policy_denied", detail: "Open another tab for a different origin" });
-    await native.validate({ scope: "tab", tab_id: lease.id, url: url.href });
-    current(lease);
-    lease.refs = undefined;
-    await chrome.tabs.update(lease.id, { url: url.href });
-  } else if (action.kind === "reload") {
-    lease.refs = undefined;
-    await chrome.tabs.reload(lease.id, { bypassCache: action.ignore_cache });
-  } else {
-    if ("ref_id" in action && action.ref_id && (!lease.refs || !action.ref_id.startsWith(`e${lease.refs}-`))) {
-      throw new BridgeFailure({ code: "stale_element_ref" });
-    }
-    await inject(lease, { kind: "act", action }, document.id);
-  }
-}
-
-async function trackNavigation(lease: Lease, change: { status?: string; url?: string }, tab: chrome.tabs.Tab) {
-  if (lease.handoff) {
-    // The user can visit an identity provider during the handoff. Continue
-    // becomes available again when the tab returns to the granted origin.
-    if (change.status === "complete") await mountBanner(lease);
-    return;
-  }
-  const raw = tab.pendingUrl ?? change.url ?? tab.url;
-  if (!raw) return;
-  try {
-    if (httpUrl(raw).origin !== lease.origin) throw new BridgeFailure({ code: "policy_denied" });
-    current(lease);
-    if (change.url) native.event({ kind: "tab_navigated", tab_id: lease.id, url: raw });
-  } catch {
-    if (leases.get(lease.id) !== lease) return;
-    await release(lease);
-    if (native.connected) native.event({ kind: "tab_reclaimed", tab_id: lease.id });
-  }
-}
-
-async function handoff(lease: Lease, state: Handoff): Promise<void> {
-  if (state.state !== "waiting_for_human") throw new BridgeFailure({ code: "protocol" });
-  const tab = await checkTab(lease);
-  lease.handoff = state;
-  lease.refs = undefined;
-  lease.citeDocument = undefined;
-  await chrome.tabs.update(lease.id, { active: true });
-  await chrome.windows.update(tab.windowId, { focused: true });
-  await mountBanner(lease).catch(() => {});
+  return execution.documentId;
 }
 
 async function mountBanner(lease: Lease): Promise<void> {
   const state = lease.handoff;
   if (!state) return;
-  const document = await documentFor(lease);
-  if (lease.handoff !== state) return;
-  await inject(lease, { kind: "handoff", state }, document.id);
-  lease.bannerDocument = document.id;
+  await checkedTab(lease);
+  if (lease.handoff !== state || lease.attachment) return;
+  const documentId = await inject(lease, { kind: "handoff", state });
+  if (lease.revoked || lease.handoff !== state || lease.attachment) {
+    await clearOverlay(lease, documentId);
+    return;
+  }
+  lease.overlay = { kind: "handoff", documentId };
 }
 
-async function clearBanner(lease: Lease): Promise<void> {
-  if (!lease.bannerDocument) return;
-  await inject(lease, { kind: "clear_handoff" }, lease.bannerDocument).catch(() => {});
-  lease.bannerDocument = undefined;
+async function clearOverlay(lease: Lease, documentId = lease.overlay?.documentId): Promise<void> {
+  if (!documentId) return;
+  if (lease.overlay?.documentId === documentId) lease.overlay = undefined;
+  await inject(lease, { kind: "clear" }, documentId).catch(() => {});
 }
 
-async function resolve(lease: Lease, resolution: Resolution, id?: string): Promise<void> {
-  const state = lease.handoff;
-  if (!state || (id && id !== state.handoff_id)) throw new BridgeFailure({ code: "handoff_reclaimed" });
-  let url: string | null = null;
-  if (resolution === "continue") url = (await documentFor(lease)).url;
-  await clearBanner(lease);
+async function beginHandoff(lease: Lease, state: Handoff): Promise<void> {
+  if (state?.state !== "waiting_for_human") throw new BridgeFailure({ code: "protocol" });
+  active(lease);
+  lease.handoff = state;
+  try {
+    await detach(lease);
+  } catch (error) {
+    await retire(lease, "tab_reclaimed");
+    throw error;
+  }
   current(lease);
+  await clearOverlay(lease);
+  current(lease);
+  if (lease.handoff !== state) return;
+  const tab = await chrome.tabs.update(lease.id, { active: true });
+  current(lease);
+  if (tab) await chrome.windows.update(tab.windowId, { focused: true });
+  await mountBanner(lease).catch(() => {});
+}
+
+function waitingHandoff(lease: Lease, id?: string): Handoff {
+  const state = lease.handoff;
+  if (!state || (id !== undefined && id !== state.handoff_id)) throw new BridgeFailure({ code: "handoff_reclaimed" });
+  return state;
+}
+
+async function continueHandoff(lease: Lease, id?: string): Promise<void> {
+  const state = waitingHandoff(lease, id);
+  const tab = await checkedTab(lease);
+  if (await native.validate({ scope: "tab", tab_id: lease.id, url: tab.url }) !== lease.origin) {
+    throw new BridgeFailure({ code: "policy_denied" });
+  }
   if (lease.handoff !== state) throw new BridgeFailure({ code: "handoff_reclaimed" });
-  native.event({ kind: "handoff_resolved", tab_id: lease.id, handoff_id: state.handoff_id, resolution, url });
+  const url = await attach(lease);
+  try {
+    native.event({ kind: "handoff_resolved", tab_id: lease.id, handoff_id: state.handoff_id, resolution: "continue", url });
+  } catch (error) {
+    await detach(lease);
+    throw error;
+  }
   lease.handoff = undefined;
-  if (resolution === "reclaim") await release(lease);
+  await clearOverlay(lease);
+}
+
+async function reclaim(lease: Lease, id?: string): Promise<void> {
+  if (!lease.handoff && id === undefined) {
+    await retire(lease, "tab_reclaimed");
+    return;
+  }
+  const state = waitingHandoff(lease, id);
+  const released = release(lease);
+  try {
+    publish({
+      kind: "handoff_resolved", tab_id: lease.id, handoff_id: state.handoff_id, resolution: "reclaim", url: null,
+    });
+  } finally {
+    await released;
+  }
 }
 
 async function lend(id: number): Promise<void> {
+  await leases.get(id)?.releasing;
   if (leases.has(id)) return;
+  const connection = generation;
   const tab = await chrome.tabs.get(id);
-  if (!tab.active || tab.pendingUrl || !tab.url) throw new BridgeFailure({ code: "policy_denied", detail: "Wait for the active tab to finish loading" });
+  if (!tab.active || tab.pendingUrl || !tab.url) {
+    throw new BridgeFailure({ code: "policy_denied", detail: "Wait for the active tab to finish loading" });
+  }
   const url = httpUrl(tab.url);
   const origin = await native.validate({ scope: "lending", url: url.href });
   if (url.origin !== origin) throw new BridgeFailure({ code: "policy_denied" });
+  requireConnection(connection);
+  if (leases.has(id)) return;
   const lease: Lease = { id, kind: "lent", origin };
   leases.set(id, lease);
   try {
-    const probe = await inject(lease, { kind: "probe" });
-    if (probe.document.url !== url.href) throw new BridgeFailure({ code: "stale_element_ref" });
-    native.event({ kind: "tab_lent", tab_id: id, url: url.href });
+    const verified = await chrome.tabs.get(id);
+    if (!verified.active || verified.url !== tab.url) throw new BridgeFailure({ code: "stale_element_ref" });
+    const attachedUrl = await attach(lease);
+    lease.published = true;
+    native.event({ kind: "tab_lent", tab_id: id, url: attachedUrl });
   } catch (error) {
     await release(lease);
     throw error;
   }
 }
 
-async function close(lease: Lease): Promise<void> {
-  await release(lease);
-  if (lease.kind === "agent") await chrome.tabs.remove(lease.id);
+async function tabClosed(id: number): Promise<void> {
+  const lease = leases.get(id);
+  if (lease) await retire(lease, "tab_closed").catch(() => {});
 }
 
-async function release(lease: Lease): Promise<void> {
-  if (leases.get(lease.id) !== lease) return;
-  leases.delete(lease.id);
-  if (lease.bannerDocument) {
-    await chrome.scripting.executeScript({
-      target: { tabId: lease.id, documentIds: [lease.bannerDocument] },
-      world: "ISOLATED", func: driveDocument, args: [lease.origin, { kind: "clear_handoff" }],
-    }).catch(() => {});
+async function retire(lease: Lease, kind: "tab_reclaimed" | "tab_closed"): Promise<void> {
+  if (lease.revoked) return;
+  const released = release(lease);
+  try {
+    if (lease.published) publish({ kind, tab_id: lease.id });
+  } finally {
+    await released;
   }
-  if (lease.kind === "agent") await chrome.tabs.ungroup(lease.id).catch(() => {});
+}
+
+async function close(lease: Lease): Promise<void> {
+  try {
+    await release(lease);
+  } finally {
+    if (lease.kind === "agent") await chrome.tabs.remove(lease.id);
+  }
+}
+
+function release(lease: Lease): Promise<void> {
+  if (lease.releasing) return lease.releasing;
+  if (leases.get(lease.id) !== lease) return Promise.resolve();
+  lease.revoked = true;
+  lease.releasing = detach(lease).finally(async () => {
+    await clearOverlay(lease);
+    if (lease.grouped) await chrome.tabs.ungroup(lease.id).catch(() => {});
+    leases.delete(lease.id);
+  });
+  return lease.releasing;
 }
 
 async function disconnect(): Promise<void> {
-  await Promise.allSettled([...leases.values()].map((lease) => lease.kind === "agent" && !lease.handoff ?
-    close(lease) : release(lease)));
+  generation++;
+  await Promise.allSettled([...leases.values()].filter((lease) => !lease.revoked).map((lease) =>
+    lease.kind === "agent" && !lease.handoff && lease.published ? close(lease) : release(lease)));
   groups.clear();
 }
 
+async function readGrants(): Promise<string[]> {
+  localGrants = await grantedOrigins();
+  return localGrants;
+}
+
 async function syncGrants(): Promise<void> {
-  const grants = await grantedOrigins();
-  if (native.connected) native.event({ kind: "policy_changed", allowed_origins: grants });
-  for (const lease of leases.values()) {
-    if (lease.kind !== "agent" || grants.includes(lease.origin)) continue;
-    await release(lease);
-    if (native.connected) native.event({ kind: "tab_reclaimed", tab_id: lease.id });
-  }
+  const previous = localGrants;
+  const grants = await readGrants();
+  const revoked = [...leases.values()].filter((lease) => previous.includes(lease.origin) && !grants.includes(lease.origin));
+  const releases = revoked.map((lease) => retire(lease, "tab_reclaimed"));
+  publish({ kind: "policy_changed", allowed_origins: grants });
+  await Promise.allSettled(releases);
 }
 
 async function changeGrant(origin: string, command: "allow_origin" | "deny_origin"): Promise<void> {
@@ -383,12 +552,8 @@ async function changeGrant(origin: string, command: "allow_origin" | "deny_origi
   }
   await chrome.storage.local.set({ [GRANTS_KEY]: [...origins].sort() });
   if (command === "deny_origin") {
-    for (const lease of leases.values()) {
-      if (lease.origin === canonical) {
-        await release(lease);
-        if (native.connected) native.event({ kind: "tab_reclaimed", tab_id: lease.id });
-      }
-    }
+    await Promise.allSettled([...leases.values()].filter((lease) => lease.origin === canonical)
+      .map((lease) => retire(lease, "tab_reclaimed")));
     if (![...origins].some((allowed) => permissionPattern(allowed) === pattern)) {
       await chrome.permissions.remove({ origins: [pattern] });
     }
@@ -400,29 +565,30 @@ async function popup(command: PopupCommand): Promise<PopupStatus | null> {
   native.start();
   switch (command.kind) {
     case "status": {
-      const lease = leases.get(command.tab_id);
+      const live = [...leases.values()].filter((lease) => lease.published && !lease.revoked);
+      const lease = live.find((lease) => lease.id === command.tab_id);
       return {
         connected: native.connected, origins: await grantedOrigins(),
-        agents: [...leases.values()].filter((lease) => lease.kind === "agent").length,
+        agents: live.filter((lease) => lease.kind === "agent").length,
         lent: lease?.kind === "lent", leased: lease !== undefined, waiting: lease?.handoff !== undefined,
       };
     }
     case "lend": await lend(command.tab_id); break;
-    case "continue": await resolve(installed(command.tab_id), "continue"); break;
-    case "reclaim": {
-      const lease = installed(command.tab_id);
-      if (lease.handoff) await resolve(lease, "reclaim");
-      else {
-        await release(lease);
-        if (native.connected) native.event({ kind: "tab_reclaimed", tab_id: lease.id });
-      }
-      break;
-    }
+    case "continue": await continueHandoff(installed(command.tab_id)); break;
+    case "reclaim": await reclaim(installed(command.tab_id)); break;
     case "cite": {
-      const lease = active(command.tab_id);
-      const document = await documentFor(lease);
-      await inject(lease, { kind: "cite" }, document.id);
-      lease.citeDocument = document.id;
+      const lease = installed(command.tab_id);
+      const attachment = active(lease);
+      await checkedTab(lease);
+      sameAttachment(lease, attachment);
+      const documentId = await inject(lease, { kind: "cite" });
+      try {
+        sameAttachment(lease, attachment);
+      } catch (error) {
+        await clearOverlay(lease, documentId);
+        throw error;
+      }
+      lease.overlay = { kind: "cite", documentId };
       break;
     }
     case "allow_origin":
@@ -431,18 +597,29 @@ async function popup(command: PopupCommand): Promise<PopupStatus | null> {
   return null;
 }
 
-async function contentMessage(id: number, doc: string, message: Record<string, unknown>): Promise<null> {
+async function contentMessage(id: number, documentId: string, message: Record<string, unknown>): Promise<null> {
   const lease = installed(id);
-  if (message.kind === "banner_resolution" && doc === lease.bannerDocument &&
-    typeof message.handoff_id === "string" && (message.resolution === "continue" || message.resolution === "reclaim")) {
-    await resolve(lease, message.resolution, message.handoff_id);
-  } else if (message.kind === "cite_selected" && doc === lease.citeDocument && !lease.handoff &&
-    (await documentFor(lease)).id === doc) {
-    const selection = message.selection as CiteSelection;
-    native.event({ kind: "cite_selected", tab_id: id, selection });
-    lease.citeDocument = undefined;
-  } else {
-    throw new BridgeFailure({ code: "policy_denied" });
+  const overlay = lease.overlay;
+  if (overlay?.documentId !== documentId) throw new BridgeFailure({ code: "policy_denied" });
+  if (overlay.kind === "handoff" && message.kind === "banner_resolution" && typeof message.handoff_id === "string") {
+    if (message.resolution === "continue") {
+      await continueHandoff(lease, message.handoff_id);
+      return null;
+    }
+    if (message.resolution === "reclaim") {
+      await reclaim(lease, message.handoff_id);
+      return null;
+    }
   }
-  return null;
+  if (overlay.kind === "cite" && message.kind === "cite_selected") {
+    const attachment = active(lease);
+    await checkedTab(lease);
+    sameAttachment(lease, attachment);
+    if (lease.overlay === overlay) {
+      lease.overlay = undefined;
+      native.event({ kind: "cite_selected", tab_id: id, selection: message.selection as CiteSelection });
+      return null;
+    }
+  }
+  throw new BridgeFailure({ code: "policy_denied" });
 }

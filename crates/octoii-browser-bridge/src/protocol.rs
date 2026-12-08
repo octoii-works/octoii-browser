@@ -4,8 +4,8 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const EXTENSION_MAX_FRAME: usize = 1_048_576;
-pub const BRIDGE_MAX_FRAME: usize = 4_194_304;
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const BRIDGE_MAX_FRAME: usize = 8_388_608;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +22,8 @@ pub enum BridgeMethod {
     List,
     #[serde(rename = "validate.url")]
     ValidateUrl,
+    #[serde(rename = "cdp.call")]
+    CdpCall,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +118,17 @@ pub enum BridgeEvent {
         tab_id: i64,
         selection: Selection,
     },
+    CdpEvent {
+        tab_id: i64,
+        method: String,
+        params: Value,
+    },
+    TabAdopted {
+        tab_id: i64,
+        opener_id: i64,
+        url: String,
+        group_id: i64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,11 +166,10 @@ pub(crate) struct TabParams {
     pub(crate) tab_id: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct TabRequest<T> {
-    pub(crate) tab_id: i64,
-    pub(crate) request: T,
+#[derive(Debug, Serialize)]
+pub(crate) struct NativeOpen {
+    pub(crate) request: octoii_browser_core::OpenRequest,
+    pub(crate) origin: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -181,19 +193,6 @@ pub(crate) enum ValidateParams {
     Granted { url: String },
     Lending { url: String },
     Tab { tab_id: i64, url: String },
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ObservedTab {
-    pub(crate) url: String,
-    pub(crate) title: String,
-    pub(crate) epoch: u64,
-    pub(crate) text: Option<String>,
-    pub(crate) text_truncated: bool,
-    pub(crate) a11y: Vec<octoii_browser_core::A11yNode>,
-    pub(crate) a11y_truncated: bool,
-    pub(crate) screenshot: Option<String>,
 }
 
 /// # Errors

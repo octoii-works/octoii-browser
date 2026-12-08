@@ -10,9 +10,9 @@ publish.workspace = true
 description = "Chrome Native Messaging bridge, 0600 UDS daemon, Tab Lease, and Handoff state machine."
 
 [dependencies]
-base64.workspace = true
 getrandom.workspace = true
 libc.workspace = true
+octoii-browser-cdp.workspace = true
 octoii-browser-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -19,10 +19,10 @@ fn manifest_requests_exactly_the_reviewed_permissions() {
     let actual: BTreeSet<_> = permissions.iter().map(|permission| permission.as_str().unwrap()).collect();
     assert_eq!(
         actual,
-        BTreeSet::from(["activeTab", "nativeMessaging", "scripting", "storage", "tabGroups", "tabs"])
+        BTreeSet::from(["debugger", "nativeMessaging", "scripting", "storage", "tabGroups", "tabs"])
     );
     assert_eq!(permissions.len(), actual.len());
-    assert_eq!(manifest["optional_host_permissions"], json!(["https://*/*", "http://*/*"]));
+    assert_eq!(manifest["optional_host_permissions"], json!(["http://*/*", "https://*/*"]));
     for key in [
         "host_permissions",
         "optional_permissions",
@@ -65,6 +65,7 @@ async fn extension_and_rust_share_protocol_constants_and_wire_names() {
         BridgeMethod::Release,
         BridgeMethod::List,
         BridgeMethod::ValidateUrl,
+        BridgeMethod::CdpCall,
     ];
     assert_eq!(wire["methods"], json!(methods));
     let events = sample_events();
@@ -119,7 +120,7 @@ async fn frame_matches(frame: &BridgeFrame, expected: Value) {
     assert_eq!(serde_json::to_value(read).unwrap(), expected);
 }
 
-fn sample_events() -> [BridgeEvent; 8] {
+fn sample_events() -> [BridgeEvent; 10] {
     let url = || "https://example.com".to_owned();
     [
         BridgeEvent::ExtensionHello {
@@ -147,6 +148,17 @@ fn sample_events() -> [BridgeEvent; 8] {
                 text: "example".into(),
                 bounds: [0.0; 4],
             },
+        },
+        BridgeEvent::CdpEvent {
+            tab_id: 31,
+            method: "Page.frameNavigated".into(),
+            params: json!({}),
+        },
+        BridgeEvent::TabAdopted {
+            tab_id: 32,
+            opener_id: 31,
+            url: url(),
+            group_id: 1,
         },
     ]
 }

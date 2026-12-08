@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use octoii_browser_core::{A11yCandidate, A11yNode, BrowserError, ObserveRequest, Sanitizer, compress_a11y};
 use serde_json::{Value, json};
@@ -145,6 +145,8 @@ impl<T: CdpTransport> CdpPage<T> {
                 marks.push(json!({"ref_id":node.ref_id, "left":geometry["left"], "top":geometry["top"]}));
             }
         }
+        let observed: HashSet<_> = a11y.iter().map(|node| node.ref_id.as_str()).collect();
+        refs.retain(|reference, _| observed.contains(reference.as_str()));
         Ok(Snapshot {
             a11y,
             refs,

@@ -256,6 +256,27 @@ impl<T: CdpTransport> CdpPage<T> {
         runtime_result(result)
     }
 
+    /// Reset element references after detaching from the browser document.
+    pub fn invalidate_references(&self) {
+        self.invalidate_refs();
+    }
+
+    /// Record a user-selected element in the page's incremental diagnostics.
+    pub fn cite(&self, text: &str) {
+        let mut data = self.data.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = data.next_seq();
+        push(
+            &mut data.console,
+            ConsoleEntry {
+                seq,
+                level: "cite".into(),
+                text: Sanitizer::sanitize_text(text, 2_048).0,
+                timestamp_ms: now_ms(),
+            },
+            500,
+        );
+    }
+
     pub(crate) fn invalidate_refs(&self) {
         let mut data = self.data.lock().expect("host page data");
         data.epoch += 1;
@@ -439,6 +460,12 @@ fn short(value: &Value) -> String {
     Sanitizer::sanitize_text(value.as_str().unwrap_or_default(), 2_048).0
 }
 
+fn diagnostic_url(value: &Value) -> String {
+    let mut url = Sanitizer::sanitize_url(value.as_str().unwrap_or_default());
+    url.truncate(url.floor_char_boundary(2_048));
+    url
+}
+
 impl PageData {
     fn diagnostics(&self, cursor: u64) -> DiagnosticsBatch {
         DiagnosticsBatch {
@@ -476,7 +503,7 @@ impl PageData {
             NetworkEntry {
                 seq: 0,
                 method: short(&params["request"]["method"]),
-                url: Sanitizer::sanitize_url(params["request"]["url"].as_str().unwrap_or_default()),
+                url: diagnostic_url(&params["request"]["url"]),
                 status: None,
                 resource_type: short(&params["type"]),
                 failed_reason: None,
@@ -527,7 +554,7 @@ impl PageData {
             message: details["exception"]["description"]
                 .as_str()
                 .map_or_else(|| short(&details["text"]), |text| Sanitizer::sanitize_text(text, 2_048).0),
-            source: Sanitizer::sanitize_url(details["url"].as_str().unwrap_or_default()),
+            source: diagnostic_url(&details["url"]),
             timestamp_ms: now_ms(),
         };
         push(&mut self.errors, entry, 200);

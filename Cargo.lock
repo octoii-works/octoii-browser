@@ -507,9 +507,9 @@ dependencies = [
 name = "octoii-browser-bridge"
 version = "0.0.1"
 dependencies = [
- "base64",
  "getrandom",
  "libc",
+ "octoii-browser-cdp",
  "octoii-browser-core",
  "serde",
  "serde_json",

@@ -2,12 +2,14 @@
 
 mod client;
 mod daemon;
+mod grants;
 mod lease;
 mod protocol;
 mod socket;
 
 pub use client::BridgeClient;
 pub use daemon::BridgeDaemon;
+pub use grants::OriginGrants;
 pub use protocol::{
     BRIDGE_MAX_FRAME, BridgeEvent, BridgeFrame, BridgeMethod, EXTENSION_MAX_FRAME, PROTOCOL_VERSION, Selection, read_frame, write_frame,
 };

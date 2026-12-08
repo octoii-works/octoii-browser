@@ -200,7 +200,7 @@ pub struct NetworkEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ScreenshotWire")]
 pub struct ScreenshotArtifact {
     pub mime_type: String,
     pub width: u32,
@@ -208,6 +208,34 @@ pub struct ScreenshotArtifact {
     #[serde(with = "base64_bytes")]
     pub png_bytes: Vec<u8>,
     pub blake3_hex: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenshotWire {
+    mime_type: String,
+    width: u32,
+    height: u32,
+    #[serde(with = "base64_bytes")]
+    png_bytes: Vec<u8>,
+    blake3_hex: String,
+}
+
+impl TryFrom<ScreenshotWire> for ScreenshotArtifact {
+    type Error = BrowserError;
+
+    fn try_from(wire: ScreenshotWire) -> Result<Self, BrowserError> {
+        let screenshot = Self::from_png(wire.png_bytes, 4_194_304)?;
+        if screenshot.mime_type == wire.mime_type
+            && screenshot.width == wire.width
+            && screenshot.height == wire.height
+            && screenshot.blake3_hex == wire.blake3_hex
+        {
+            Ok(screenshot)
+        } else {
+            Err(BrowserError::Protocol("PNG screenshot metadata does not match its bytes".into()))
+        }
+    }
 }
 
 impl ScreenshotArtifact {
@@ -249,7 +277,11 @@ mod base64_bytes {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        STANDARD.decode(String::deserialize(deserializer)?).map_err(D::Error::custom)
+        let encoded = String::deserialize(deserializer)?;
+        if encoded.len() > 4_194_304_usize.div_ceil(3) * 4 {
+            return Err(D::Error::custom("PNG screenshot exceeds its size limit"));
+        }
+        STANDARD.decode(encoded).map_err(D::Error::custom)
     }
 }
 
@@ -494,6 +526,19 @@ pub enum BrowserError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_wire_rejects_invalid_png_and_mismatched_metadata() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
+        let artifact = ScreenshotArtifact::from_png(STANDARD.decode(encoded).unwrap(), 100).unwrap();
+        let mut wire = serde_json::to_value(artifact).unwrap();
+        assert!(serde_json::from_value::<ScreenshotArtifact>(wire.clone()).is_ok());
+        wire["width"] = serde_json::json!(2);
+        assert!(serde_json::from_value::<ScreenshotArtifact>(wire.clone()).is_err());
+        wire["png_bytes"] = serde_json::json!("bm90IGFuIGltYWdl");
+        assert!(serde_json::from_value::<ScreenshotArtifact>(wire).is_err());
+    }
 
     #[test]
     fn profile_names_waits_and_screenshot_options_are_bounded() {

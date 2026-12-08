@@ -4,6 +4,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::daemon::NativeTabTransport;
+use octoii_browser_cdp::{CdpPage, PageScope};
 use octoii_browser_core::{
     BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, HandoffResolution, HandoffState, Sanitizer,
 };
@@ -25,7 +27,9 @@ pub(crate) enum TabLeaseKind {
 
 #[derive(Debug)]
 pub(crate) struct TabLease {
-    pub(crate) handle: BrowserHandle,
+    pub(crate) page: Arc<CdpPage<NativeTabTransport>>,
+    pub(crate) ready: bool,
+    pub(crate) children: VecDeque<BrowserHandle>,
     pub(crate) kind: TabLeaseKind,
     pub(crate) origin: Origin,
     pub(crate) operations: Arc<Mutex<()>>,
@@ -35,6 +39,10 @@ pub(crate) struct TabLease {
 }
 
 impl TabLease {
+    pub(crate) fn handle(&self) -> &BrowserHandle {
+        self.page.handle()
+    }
+
     pub(crate) fn waiting(&self) -> bool {
         matches!(*self.state.borrow(), HandoffState::WaitingForHuman { .. })
     }
@@ -84,16 +92,33 @@ pub(crate) struct TabLeaseTable {
 }
 
 impl TabLeaseTable {
-    pub(crate) fn insert_agent(&mut self, tab_id: i64, ttl: Option<u64>, origin: Origin) -> Result<BrowserHandle, BrowserError> {
+    pub(crate) fn insert_agent(
+        &mut self,
+        tab_id: i64,
+        ttl: Option<u64>,
+        origin: Origin,
+        transport: NativeTabTransport,
+    ) -> Result<Arc<CdpPage<NativeTabTransport>>, BrowserError> {
         let idle_ttl = ttl.map_or(DEFAULT_IDLE, |ttl| Duration::from_secs(ttl.clamp(1, 86_400)));
-        self.insert(tab_id, TabLeaseKind::AgentOwned { idle_ttl }, origin)
+        self.insert(tab_id, TabLeaseKind::AgentOwned { idle_ttl }, origin, transport)
     }
 
-    pub(crate) fn insert_lent(&mut self, tab_id: i64, origin: Origin) -> Result<BrowserHandle, BrowserError> {
-        self.insert(tab_id, TabLeaseKind::UserLent, origin)
+    pub(crate) fn insert_lent(
+        &mut self,
+        tab_id: i64,
+        origin: Origin,
+        transport: NativeTabTransport,
+    ) -> Result<Arc<CdpPage<NativeTabTransport>>, BrowserError> {
+        self.insert(tab_id, TabLeaseKind::UserLent, origin, transport)
     }
 
-    fn insert(&mut self, tab_id: i64, kind: TabLeaseKind, origin: Origin) -> Result<BrowserHandle, BrowserError> {
+    fn insert(
+        &mut self,
+        tab_id: i64,
+        kind: TabLeaseKind,
+        origin: Origin,
+        transport: NativeTabTransport,
+    ) -> Result<Arc<CdpPage<NativeTabTransport>>, BrowserError> {
         if tab_id < 0 || self.by_tab.contains_key(&tab_id) {
             return Err(BrowserError::Protocol("invalid or already leased browser tab".into()));
         }
@@ -103,10 +128,13 @@ impl TabLeaseTable {
             target_id: tab_id.to_string(),
             created_at_ms: now_ms(),
         };
+        let page = Arc::new(CdpPage::new(handle, transport, PageScope::Leased(origin.clone())));
         self.by_tab.insert(
             tab_id,
             TabLease {
-                handle: handle.clone(),
+                page: page.clone(),
+                ready: false,
+                children: VecDeque::new(),
                 kind,
                 origin,
                 operations: Arc::new(Mutex::new(())),
@@ -115,7 +143,7 @@ impl TabLeaseTable {
                 last_used: Instant::now(),
             },
         );
-        Ok(handle)
+        Ok(page)
     }
 
     pub(crate) fn get(&self, handle: &BrowserHandle) -> Result<(i64, &TabLease), BrowserError> {
@@ -123,7 +151,7 @@ impl TabLeaseTable {
         let lease = self
             .by_tab
             .get(&id)
-            .filter(|lease| lease.handle == *handle)
+            .filter(|lease| lease.ready && lease.handle() == handle)
             .ok_or(BrowserError::TabNotLeased)?;
         Ok((id, lease))
     }
@@ -139,7 +167,12 @@ impl TabLeaseTable {
     }
 
     pub(crate) fn list(&self) -> Vec<BrowserHandle> {
-        let mut handles: Vec<_> = self.by_tab.values().map(|lease| lease.handle.clone()).collect();
+        let mut handles: Vec<_> = self
+            .by_tab
+            .values()
+            .filter(|lease| lease.ready)
+            .map(|lease| lease.handle().clone())
+            .collect();
         handles.sort_unstable_by(|left, right| left.id.cmp(&right.id));
         handles
     }
@@ -160,6 +193,7 @@ impl TabLeaseTable {
             instructions: Sanitizer::sanitize_text(&request.instructions, 2_048).0,
             started_at_ms: now_ms(),
         };
+        lease.page.invalidate_references();
         lease.deadline = Some(Instant::now() + timeout);
         lease.state.send_replace(state.clone());
         Ok(state)
@@ -207,9 +241,11 @@ impl TabLeaseTable {
     }
 
     pub(crate) fn revoke(&mut self, tab_id: i64) {
-        if let Some(lease) = self.by_tab.remove(&tab_id)
-            && let Some(id) = state_id(&lease.state()).map(str::to_owned)
-        {
+        let Some(lease) = self.by_tab.remove(&tab_id) else {
+            return;
+        };
+        lease.page.mark_closed();
+        if let Some(id) = state_id(&lease.state()).map(str::to_owned) {
             if lease.waiting() {
                 lease.state.send_replace(HandoffState::Reclaimed {
                     handoff_id: id,
@@ -220,10 +256,29 @@ impl TabLeaseTable {
                 self.revoked.pop_front();
             }
             self.revoked.push_back(Resolved {
-                handle: lease.handle,
+                handle: lease.handle().clone(),
                 state: lease.state.subscribe(),
             });
         }
+    }
+
+    pub(crate) fn ready(&mut self, tab_id: i64) -> Result<(), BrowserError> {
+        self.by_tab.get_mut(&tab_id).ok_or(BrowserError::TabNotLeased)?.ready = true;
+        Ok(())
+    }
+
+    pub(crate) fn record_child(&mut self, opener: i64, child: BrowserHandle) -> Result<(), BrowserError> {
+        let lease = self.by_tab.get_mut(&opener).ok_or(BrowserError::TabNotLeased)?;
+        lease.check_active()?;
+        if lease.children.len() >= 32 {
+            lease.children.pop_front();
+        }
+        lease.children.push_back(child);
+        Ok(())
+    }
+
+    pub(crate) fn take_child(&mut self, tab_id: i64) -> Option<BrowserHandle> {
+        self.by_tab.get_mut(&tab_id)?.children.pop_front()
     }
 
     pub(crate) fn expired(&self) -> Vec<i64> {

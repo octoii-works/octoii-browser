@@ -1,22 +1,21 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     net::IpAddr,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use octoii_browser_cdp::{CdpPage, CdpTransport};
 use octoii_browser_core::{
-    ActionResult, BrowserAction, BrowserError, BrowserHandle, BrowserLocation, ConsoleEntry, DiagnosticsBatch, HandoffRequest,
-    HandoffResolution, HandoffState, ObserveRequest, OpenRequest, OriginMode, OriginPattern, OriginPolicy, PageView, Sanitizer,
-    ScreenshotArtifact,
+    BoxFuture, BrowserAction, BrowserError, BrowserHandle, BrowserLocation, CdpMethodPolicy, DiagnosticsBatch, HandoffRequest,
+    HandoffResolution, HandoffState, ObserveRequest, OpenRequest, OriginMode, OriginPolicy, PageView, Sanitizer, Viewport,
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UnixStream,
@@ -24,14 +23,15 @@ use tokio::{
     task::JoinSet,
     time::{Instant, interval, timeout},
 };
-use url::{Host, Url};
+use url::{Host, Origin, Url};
 
 use crate::{
+    grants::{OriginGrants, exact_origin},
     lease::{MAX_HANDOFF_SECS, TabLeaseKind, TabLeaseTable, state_id},
     protocol::{
         BRIDGE_MAX_FRAME, BeginParams, BridgeEvent, BridgeFrame, BridgeMethod, EXTENSION_MAX_FRAME, HandleParams, HandleRequest,
-        ObservedTab, OpenedTab, PROTOCOL_VERSION, Selection, TabParams, TabRequest, ValidateParams, WaitParams, bad_message, decode,
-        encode, read_frame, write_frame,
+        NativeOpen, OpenedTab, PROTOCOL_VERSION, TabParams, ValidateParams, WaitParams, bad_message, decode, encode, read_frame,
+        write_frame,
     },
     socket::{BoundSocket, authenticate},
 };
@@ -43,19 +43,57 @@ type Replies = Mutex<HashMap<u64, oneshot::Sender<BridgeFrame>>>;
 pub struct BridgeDaemon {
     socket: BoundSocket,
     policy: OriginPolicy,
+    grants: OriginGrants,
 }
 
 #[derive(Debug)]
 struct Session {
     baseline: OriginPolicy,
-    approved: Mutex<Vec<OriginPattern>>,
+    approved: Mutex<BTreeSet<String>>,
+    grants: OriginGrants,
     ready: AtomicBool,
     requests: mpsc::Sender<BridgeFrame>,
     replies: Replies,
     serial: AtomicU64,
     leases: Mutex<TabLeaseTable>,
-    citations: Mutex<HashMap<i64, (u64, Selection)>>,
-    citation_seq: AtomicU64,
+}
+
+#[derive(Debug)]
+pub(crate) struct NativeTabTransport {
+    tab_id: i64,
+    session: Weak<Session>,
+}
+
+impl CdpTransport for NativeTabTransport {
+    fn call(&self, method: &'static str, params: Value) -> BoxFuture<'_, Result<Value, BrowserError>> {
+        Box::pin(async move {
+            if !CdpMethodPolicy::is_allowed_method(method) {
+                return Err(BrowserError::PolicyDenied("CDP command is outside the tab allowlist".into()));
+            }
+            let session = self.session.upgrade().ok_or_else(unavailable)?;
+            session
+                .native(
+                    BridgeMethod::CdpCall,
+                    json!({"tab_id":self.tab_id,"command":method,"params":params}),
+                )
+                .await
+        })
+    }
+}
+
+type LeasedPage = Arc<CdpPage<NativeTabTransport>>;
+type LeaseOperation<'a> = (i64, LeasedPage, LeaseActivity<'a>);
+
+struct LeaseActivity<'a> {
+    id: i64,
+    leases: &'a Mutex<TabLeaseTable>,
+    _operation: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for LeaseActivity<'_> {
+    fn drop(&mut self) {
+        self.leases.lock().expect("tab leases").touch(self.id);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -72,7 +110,13 @@ impl BridgeDaemon {
         Ok(Self {
             socket: BoundSocket::bind(path)?,
             policy,
+            grants: OriginGrants::default(),
         })
+    }
+
+    #[must_use]
+    pub fn origin_grants(&self) -> OriginGrants {
+        self.grants.clone()
     }
 
     /// Serve authenticated socket clients until Native Messaging disconnects.
@@ -81,19 +125,20 @@ impl BridgeDaemon {
     /// Returns an error for malformed extension messages or failed transport I/O.
     pub async fn serve(self, reader: impl AsyncRead + Unpin, writer: impl AsyncWrite + Unpin) -> Result<(), BrowserError> {
         let (requests, outbound) = mpsc::channel(64);
+        let (notifications, events) = mpsc::channel(256);
         let session = Arc::new(Session {
             baseline: self.policy,
-            approved: Mutex::new(Vec::new()),
+            approved: Mutex::default(),
+            grants: self.grants,
             ready: AtomicBool::new(false),
             requests,
             replies: Replies::default(),
             serial: AtomicU64::new(1),
             leases: Mutex::new(TabLeaseTable::default()),
-            citations: Mutex::new(HashMap::new()),
-            citation_seq: AtomicU64::new(0),
         });
         tokio::select! {
-            result = native_read(reader, session.clone()) => result,
+            result = native_read(reader, session.clone(), notifications) => result,
+            result = native_events(events, session.clone()) => result,
             result = native_write(writer, outbound) => result,
             result = accept_clients(&self.socket, session.clone()) => result,
             () = expire(session) => unreachable!("expiry task runs until the connection closes"),
@@ -101,39 +146,61 @@ impl BridgeDaemon {
     }
 }
 
-async fn native_read(mut reader: impl AsyncRead + Unpin, session: Arc<Session>) -> Result<(), BrowserError> {
+async fn native_read(
+    mut reader: impl AsyncRead + Unpin,
+    session: Arc<Session>,
+    events: mpsc::Sender<BridgeEvent>,
+) -> Result<(), BrowserError> {
     let mut validators = JoinSet::new();
-    loop {
-        tokio::select! {
-            // Frame reads own all their bytes until they finish. Validation tasks
-            // reply independently so an extension can ask while handling an RPC.
-            result = read_frame(&mut reader, BRIDGE_MAX_FRAME) => {
-                let Some(frame) = result? else { return Ok(()) };
-                match frame {
-                    BridgeFrame::Response {id, ..} => {
-                        let response = session.replies.lock().expect("bridge replies").remove(&id);
-                        if let Some(response) = response {
-                            let _ = response.send(frame);
-                        }
-                    }
-                    BridgeFrame::Event {event} => session.event(event).await?,
-                    BridgeFrame::Request {id, method: BridgeMethod::ValidateUrl, params} => {
-                        let session = session.clone();
-                        while validators.try_join_next().is_some() {}
-                        if validators.len() >= 32 {
-                            session.enqueue(BridgeFrame::reply(id, Err(BrowserError::Timeout))).await?;
-                        } else {
-                            validators.spawn(async move {
-                                let result = session.validate(params).await;
-                                session.enqueue(BridgeFrame::reply(id, result)).await
-                            });
-                        }
-                    }
-                    BridgeFrame::Request { .. } => return Err(bad_message()),
+    while let Some(frame) = read_frame(&mut reader, BRIDGE_MAX_FRAME).await? {
+        match frame {
+            BridgeFrame::Response { id, .. } => {
+                let sender = session.replies.lock().expect("bridge replies").remove(&id);
+                if let Some(sender) = sender {
+                    let _ = sender.send(frame);
                 }
             }
+            BridgeFrame::Event {
+                event: BridgeEvent::CdpEvent { tab_id, method, params },
+            } => {
+                if CdpMethodPolicy::is_allowed_event(&method)
+                    && let Some(page) = session.active_page(tab_id)
+                {
+                    page.event(&method, &params);
+                }
+            }
+            BridgeFrame::Event { event } => {
+                events
+                    .try_send(event)
+                    .map_err(|_| BrowserError::Protocol("too many native browser events".into()))?;
+            }
+            BridgeFrame::Request {
+                id,
+                method: BridgeMethod::ValidateUrl,
+                params,
+            } => {
+                while validators.try_join_next().is_some() {}
+                if validators.len() >= 32 {
+                    session.enqueue(BridgeFrame::reply(id, Err(BrowserError::Timeout))).await?;
+                } else {
+                    let session = session.clone();
+                    validators.spawn(async move {
+                        let result = session.validate(params).await;
+                        session.enqueue(BridgeFrame::reply(id, result)).await
+                    });
+                }
+            }
+            BridgeFrame::Request { .. } => return Err(bad_message()),
         }
     }
+    Ok(())
+}
+
+async fn native_events(mut events: mpsc::Receiver<BridgeEvent>, session: Arc<Session>) -> Result<(), BrowserError> {
+    while let Some(event) = events.recv().await {
+        session.event(event).await?;
+    }
+    Ok(())
 }
 
 async fn native_write(mut writer: impl AsyncWrite + Unpin, mut requests: mpsc::Receiver<BridgeFrame>) -> Result<(), BrowserError> {
@@ -205,48 +272,42 @@ impl Session {
         .map_err(|_| BrowserError::Timeout)?
     }
 
-    fn privileges(&self, raw: &str, scope: Scope) -> Result<Url, BrowserError> {
+    async fn checked_url(&self, raw: &str, scope: Scope) -> Result<Url, BrowserError> {
         if !self.ready.load(Ordering::Acquire) {
             return Err(unavailable());
         }
-        let parsed = Url::parse(raw).map_err(|_| BrowserError::InvalidUrl)?;
-        let origin = parsed.origin();
-        let mut policy = self.baseline.clone();
-        let configured = policy.mode == OriginMode::PublicInternet || !policy.allowed_origins.is_empty();
-        if configured {
+        let url = self.baseline.check_user_lent_url(raw)?;
+        let origin = url.origin();
+        let lends = match scope {
+            Scope::Granted => {
+                let name = origin.ascii_serialization();
+                if !self.grants.contains(&name) && !self.approved.lock().expect("origin grants").contains(&name) {
+                    return Err(BrowserError::PolicyDenied("origin needs explicit approval".into()));
+                }
+                false
+            }
+            Scope::Lending => true,
+            Scope::Tab(id) => {
+                let table = self.leases.lock().expect("tab leases");
+                let lease = table.tab(id)?;
+                lease.check_origin(&origin)?;
+                matches!(lease.kind, TabLeaseKind::UserLent)
+            }
+        };
+        if !lends {
+            let mut policy = self.baseline.clone();
+            if policy.mode != OriginMode::PublicInternet && policy.allowed_origins.is_empty() {
+                policy.allowed_origins.push(origin.ascii_serialization().parse()?);
+            }
             policy.check_url(raw)?;
         }
-        policy.mode = OriginMode::AllowlistOnly;
-        policy.allowed_origins.clone_from(&self.approved.lock().expect("origin grants"));
-        if let Scope::Tab(tab_id) = scope {
-            let leases = self.leases.lock().expect("tab leases");
-            let lease = leases.tab(tab_id)?;
-            lease.check_origin(&origin)?;
-            if matches!(lease.kind, TabLeaseKind::UserLent) {
-                policy.allowed_origins.push(lease.origin.ascii_serialization().parse()?);
-            }
-        } else if matches!(scope, Scope::Lending) {
-            policy.allowed_origins.push(origin.ascii_serialization().parse()?);
-        }
-        policy.check_url(raw)
-    }
-
-    async fn checked_url(&self, raw: &str, scope: Scope) -> Result<Url, BrowserError> {
-        let url = self.privileges(raw, scope)?;
         if let Some(Host::Domain(host)) = url.host() {
-            let port = url.port_or_known_default().ok_or(BrowserError::InvalidUrl)?;
-            let name = host.trim_end_matches('.');
-            let ips = if name == "localhost" || name.ends_with(".localhost") {
-                vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)]
+            let ips = resolve_host(host, url.port_or_known_default().ok_or(BrowserError::InvalidUrl)?).await?;
+            if lends {
+                self.baseline.check_user_lent_ips(&ips)?;
             } else {
-                timeout(Duration::from_secs(3), tokio::net::lookup_host((host, port)))
-                    .await
-                    .map_err(|_| BrowserError::Timeout)?
-                    .map_err(|_| BrowserError::PolicyDenied("could not resolve tab origin".into()))?
-                    .map(|address| address.ip())
-                    .collect()
-            };
-            self.baseline.check_resolved_ips(&url, &ips)?;
+                self.baseline.check_resolved_ips(&url, &ips)?;
+            }
         }
         Ok(url)
     }
@@ -261,7 +322,7 @@ impl Session {
         encode(url.origin().ascii_serialization())
     }
 
-    async fn event(&self, event: BridgeEvent) -> Result<(), BrowserError> {
+    async fn event(self: &Arc<Self>, event: BridgeEvent) -> Result<(), BrowserError> {
         match event {
             BridgeEvent::ExtensionHello { version, allowed_origins } => {
                 if version != PROTOCOL_VERSION || self.ready.load(Ordering::Acquire) {
@@ -273,14 +334,14 @@ impl Session {
             _ if !self.ready.load(Ordering::Acquire) => return Err(bad_message()),
             BridgeEvent::PolicyChanged { allowed_origins } => self.update_origins(&allowed_origins)?,
             BridgeEvent::TabLent { tab_id, url } => {
-                if let Ok(url) = self.checked_url(&url, Scope::Lending).await {
-                    self.leases.lock().expect("tab leases").insert_lent(tab_id, url.origin())?;
+                if self.lend(tab_id, &url).await.is_err() {
+                    self.release(tab_id).await;
                 }
             }
             BridgeEvent::TabClosed { tab_id } | BridgeEvent::TabReclaimed { tab_id } => self.revoke(tab_id),
             BridgeEvent::TabNavigated { tab_id, url } => {
-                if self.checked_url(&url, Scope::Tab(tab_id)).await.is_err() {
-                    self.revoke(tab_id);
+                if self.page(tab_id).is_ok() && self.checked_url(&url, Scope::Tab(tab_id)).await.is_err() {
+                    self.release(tab_id).await;
                 }
             }
             BridgeEvent::HandoffResolved {
@@ -289,45 +350,129 @@ impl Session {
                 resolution,
                 url,
             } => {
-                let resolution = match resolution {
-                    HandoffResolution::Continue => {
-                        if let Some(url) = url
-                            && self.checked_url(&url, Scope::Tab(tab_id)).await.is_ok()
-                        {
-                            HandoffResolution::Continue
-                        } else {
-                            HandoffResolution::Reclaim
-                        }
-                    }
-                    HandoffResolution::Reclaim => HandoffResolution::Reclaim,
-                };
-                self.leases.lock().expect("tab leases").resolve(tab_id, &handoff_id, resolution);
+                self.resolve_handoff(tab_id, &handoff_id, resolution, url.as_deref()).await;
             }
             BridgeEvent::CiteSelected { tab_id, selection } => {
-                if self.leases.lock().expect("tab leases").tab(tab_id).is_ok() {
-                    let seq = self.citation_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.citations.lock().expect("cites").insert(tab_id, (seq, selection));
+                if let Some(page) = self.active_page(tab_id) {
+                    page.cite(&format!("{} {} {}", selection.tag_name, selection.selector, selection.text));
+                }
+            }
+            BridgeEvent::CdpEvent { .. } => return Err(bad_message()),
+            BridgeEvent::TabAdopted {
+                tab_id,
+                opener_id,
+                url,
+                group_id,
+            } => {
+                if self.adopt(tab_id, opener_id, &url, group_id).await.is_err() {
+                    self.release(tab_id).await;
                 }
             }
         }
         Ok(())
     }
 
+    fn page(&self, id: i64) -> Result<LeasedPage, BrowserError> {
+        self.leases.lock().expect("tab leases").tab(id).map(|lease| lease.page.clone())
+    }
+
+    fn active_page(&self, id: i64) -> Option<LeasedPage> {
+        let leases = self.leases.lock().expect("tab leases");
+        let lease = leases.tab(id).ok()?;
+        lease.check_active().ok()?;
+        Some(lease.page.clone())
+    }
+
+    async fn lend(self: &Arc<Self>, tab_id: i64, url: &str) -> Result<(), BrowserError> {
+        let origin = self.checked_url(url, Scope::Lending).await?.origin();
+        let page = self
+            .leases
+            .lock()
+            .expect("tab leases")
+            .insert_lent(tab_id, origin, self.transport(tab_id))?;
+        self.finish_attach(tab_id, &page, None).await
+    }
+
+    async fn adopt(self: &Arc<Self>, id: i64, opener: i64, url: &str, group: i64) -> Result<(), BrowserError> {
+        if group < 0 || self.active_page(opener).is_none() {
+            return Err(BrowserError::TabNotLeased);
+        }
+        let origin = self.checked_url(url, Scope::Tab(opener)).await?.origin();
+        let page = self.attach_agent(id, origin, None).await?;
+        self.leases.lock().expect("tab leases").record_child(opener, page.handle().clone())
+    }
+
+    async fn attach_agent(self: &Arc<Self>, id: i64, origin: Origin, ttl: Option<u64>) -> Result<LeasedPage, BrowserError> {
+        let page = self
+            .leases
+            .lock()
+            .expect("tab leases")
+            .insert_agent(id, ttl, origin, self.transport(id))?;
+        self.finish_attach(id, &page, None).await?;
+        Ok(page)
+    }
+
+    async fn finish_attach(&self, id: i64, page: &LeasedPage, viewport: Option<Viewport>) -> Result<(), BrowserError> {
+        if let Err(error) = page.initialize(viewport).await {
+            self.release(id).await;
+            return Err(error);
+        }
+        self.leases.lock().expect("tab leases").ready(id)
+    }
+
+    async fn resolve_handoff(&self, id: i64, handoff_id: &str, resolution: HandoffResolution, url: Option<&str>) {
+        let page = {
+            let table = self.leases.lock().expect("tab leases");
+            table
+                .tab(id)
+                .ok()
+                .filter(|lease| lease.waiting() && state_id(&lease.state()) == Some(handoff_id))
+                .map(|lease| lease.page.clone())
+        };
+        let Some(page) = page else { return };
+        if matches!(resolution, HandoffResolution::Reclaim) {
+            self.revoke(id);
+            return;
+        }
+        if let Some(url) = url
+            && self.checked_url(url, Scope::Tab(id)).await.is_ok()
+            && page.initialize(None).await.is_ok()
+        {
+            self.leases
+                .lock()
+                .expect("tab leases")
+                .resolve(id, handoff_id, HandoffResolution::Continue);
+        } else {
+            self.release(id).await;
+        }
+    }
+
+    fn transport(self: &Arc<Self>, id: i64) -> NativeTabTransport {
+        NativeTabTransport {
+            tab_id: id,
+            session: Arc::downgrade(self),
+        }
+    }
+
     fn update_origins(&self, names: &[String]) -> Result<(), BrowserError> {
-        if names.len() > 256 || names.iter().any(|name| name.len() > 2_048 || name.contains('*')) {
+        if names.len() > 256 {
             return Err(bad_message());
         }
-        let patterns = names.iter().map(|name| name.parse()).collect::<Result<_, _>>()?;
+        let patterns = names.iter().map(|name| exact_origin(name)).collect::<Result<_, _>>()?;
         *self.approved.lock().expect("origin grants") = patterns;
         Ok(())
     }
 
-    fn revoke(&self, tab_id: i64) {
-        self.leases.lock().expect("tab leases").revoke(tab_id);
-        self.citations.lock().expect("cites").remove(&tab_id);
+    fn revoke(&self, id: i64) {
+        self.leases.lock().expect("tab leases").revoke(id);
     }
 
-    async fn client_request(&self, method: BridgeMethod, params: Value) -> Result<Value, BrowserError> {
+    async fn release(&self, id: i64) {
+        self.revoke(id);
+        let _ = self.native(BridgeMethod::Release, TabParams { tab_id: id }).await;
+    }
+
+    async fn client_request(self: &Arc<Self>, method: BridgeMethod, params: Value) -> Result<Value, BrowserError> {
         if !self.ready.load(Ordering::Acquire) {
             return Err(unavailable());
         }
@@ -351,11 +496,11 @@ impl Session {
                 self.handoff(&handle, request).await
             }
             BridgeMethod::Close => self.close(decode(params)?).await,
-            BridgeMethod::Release | BridgeMethod::ValidateUrl => Err(bad_message()),
+            BridgeMethod::Release | BridgeMethod::ValidateUrl | BridgeMethod::CdpCall => Err(bad_message()),
         }
     }
 
-    async fn open(&self, mut request: OpenRequest) -> Result<Value, BrowserError> {
+    async fn open(self: &Arc<Self>, mut request: OpenRequest) -> Result<Value, BrowserError> {
         if request.location != BrowserLocation::UserBrowser {
             return Err(BrowserError::PolicyDenied("request targets a different backend".into()));
         }
@@ -363,24 +508,37 @@ impl Session {
             viewport.validate()?;
         }
         let expected = self.checked_url(&request.url, Scope::Granted).await?;
+        let origin = expected.origin();
         request.url = expected.as_str().into();
         request.label = request.label.map(|label| Sanitizer::sanitize_text(&label, 256).0);
         let ttl = request.idle_ttl_secs;
-        let opened: OpenedTab = decode(self.native(BridgeMethod::Open, request).await?)?;
+        let viewport = request.viewport;
+        let opened: OpenedTab = decode(
+            self.native(
+                BridgeMethod::Open,
+                NativeOpen {
+                    request,
+                    origin: origin.ascii_serialization(),
+                },
+            )
+            .await?,
+        )?;
         let final_url = self.checked_url(&opened.url, Scope::Granted).await;
-        if opened.group_id < 0 || !final_url.is_ok_and(|url| url.origin() == expected.origin()) {
+        if opened.group_id < 0 || !final_url.is_ok_and(|url| url.origin() == origin) {
             let _ = self.native(BridgeMethod::Close, TabParams { tab_id: opened.tab_id }).await;
             return Err(BrowserError::PolicyDenied("new tab failed to acquire a lease".into()));
         }
-        encode(
-            self.leases
-                .lock()
-                .expect("tab leases")
-                .insert_agent(opened.tab_id, ttl, expected.origin())?,
-        )
+        let id = opened.tab_id;
+        let page = self
+            .leases
+            .lock()
+            .expect("tab leases")
+            .insert_agent(id, ttl, origin, self.transport(id))?;
+        self.finish_attach(id, &page, viewport).await?;
+        encode(page.handle())
     }
 
-    async fn operation(&self, handle: &BrowserHandle) -> Result<(i64, tokio::sync::OwnedMutexGuard<()>), BrowserError> {
+    async fn operation(&self, handle: &BrowserHandle) -> Result<LeaseOperation<'_>, BrowserError> {
         let (tab_id, ops) = {
             let leases = self.leases.lock().expect("tab leases");
             let (id, lease) = leases.get(handle)?;
@@ -388,9 +546,17 @@ impl Session {
         };
         let guard = ops.lock_owned().await;
         let mut leases = self.leases.lock().expect("tab leases");
-        leases.get(handle)?;
+        let page = leases.get(handle)?.1.page.clone();
         leases.touch(tab_id);
-        Ok((tab_id, guard))
+        Ok((
+            tab_id,
+            page,
+            LeaseActivity {
+                id: tab_id,
+                leases: &self.leases,
+                _operation: guard,
+            },
+        ))
     }
 
     fn active(&self, handle: &BrowserHandle) -> Result<(), BrowserError> {
@@ -398,97 +564,31 @@ impl Session {
     }
 
     async fn observe(&self, handle: &BrowserHandle, request: ObserveRequest) -> Result<Value, BrowserError> {
-        let (tab_id, _operation) = self.operation(handle).await?;
+        let (_, page, _operation) = self.operation(handle).await?;
         let state = self.leases.lock().expect("tab leases").get(handle)?.1.state();
         if matches!(state, HandoffState::WaitingForHuman { .. }) {
             return encode(blank_view(handle.clone(), state));
         }
-        let request = request.bounded();
-        let data = self.native(BridgeMethod::Observe, TabRequest { tab_id, request }).await?;
-        let page: ObservedTab = decode(data)?;
-        if self.checked_url(&page.url, Scope::Tab(tab_id)).await.is_err() {
-            self.revoke(tab_id);
-            return Err(BrowserError::TabNotLeased);
-        }
+        let mut view = page.observe(request).await?;
         self.active(handle)?;
-        encode(self.sanitize_page(handle.clone(), state, page, request)?)
+        view.handoff = Some(state);
+        encode(view)
     }
 
-    fn sanitize_page(
-        &self,
-        handle: BrowserHandle,
-        state: HandoffState,
-        page: ObservedTab,
-        request: ObserveRequest,
-    ) -> Result<PageView, BrowserError> {
-        let mut view = blank_view(handle, state);
-        view.url = Sanitizer::sanitize_url(&page.url);
-        view.title = clean(&page.title);
-        view.epoch = page.epoch;
-        if request.include_text
-            && let Some(text) = page.text
-        {
-            let (text, truncated) = Sanitizer::sanitize_text(&text, request.max_text_bytes);
-            view.text = Some(text);
-            view.text_truncated = page.text_truncated || truncated;
-        }
-        if request.include_a11y {
-            view.a11y_truncated = page.a11y_truncated || page.a11y.len() > request.max_a11y_nodes;
-            view.a11y = page
-                .a11y
-                .into_iter()
-                .take(request.max_a11y_nodes)
-                .map(|mut node| {
-                    node.ref_id = clean(&node.ref_id);
-                    node.name = clean(&node.name);
-                    node.role = clean(&node.role);
-                    node.value = node.value.as_deref().map(clean);
-                    node.description = node.description.as_deref().map(clean);
-                    node
-                })
-                .collect();
-        }
-        if request.include_screenshot
-            && let Some(encoded) = page.screenshot
-        {
-            let png = STANDARD.decode(encoded).map_err(|_| bad_message())?;
-            view.screenshot = Some(ScreenshotArtifact::from_png(png, request.max_screenshot_bytes)?);
-        }
-        let tab_id = view.handle.target_id.parse().map_err(|_| BrowserError::TabNotLeased)?;
-        let cites = self.citations.lock().expect("cites");
-        if let Some((seq, citation)) = cites.get(&tab_id) {
-            view.next_diag_cursor = *seq;
-            if *seq > request.diag_cursor.unwrap_or_default() {
-                let description = format!("{} {} {}", citation.tag_name, citation.selector, citation.text);
-                view.diagnostics.console.push(ConsoleEntry {
-                    seq: *seq,
-                    level: "cite".into(),
-                    text: clean(&description),
-                    timestamp_ms: 0,
-                });
-            }
-        }
-        Ok(view)
-    }
-
-    async fn act(&self, handle: &BrowserHandle, request: BrowserAction) -> Result<Value, BrowserError> {
-        let (tab_id, _operation) = self.operation(handle).await?;
+    async fn act(&self, handle: &BrowserHandle, action: BrowserAction) -> Result<Value, BrowserError> {
+        let (id, page, _operation) = self.operation(handle).await?;
         self.active(handle)?;
-        request.validate()?;
-        if let BrowserAction::Navigate { url } = &request {
-            self.checked_url(url, Scope::Tab(tab_id)).await?;
+        if let BrowserAction::Navigate { url } = &action {
+            self.checked_url(url, Scope::Tab(id)).await?;
         }
-        let result: ActionResult = decode(self.native(BridgeMethod::Act, TabRequest { tab_id, request }).await?)?;
+        let mut result = page.act(action).await?;
         self.active(handle)?;
-        // This backend exposes closed actions and no bridge-provided arbitrary result.
-        if result.value.is_some() {
-            return Err(bad_message());
-        }
+        result.spawned_handle = self.leases.lock().expect("tab leases").take_child(id);
         encode(result)
     }
 
     async fn handoff(&self, handle: &BrowserHandle, request: HandoffRequest) -> Result<Value, BrowserError> {
-        let (tab_id, _operation) = self.operation(handle).await?;
+        let (tab_id, _, _operation) = self.operation(handle).await?;
         let state = self.leases.lock().expect("tab leases").begin(tab_id, request)?;
         let result = self
             .native(
@@ -523,7 +623,7 @@ impl Session {
     }
 
     async fn close(&self, params: HandleParams) -> Result<Value, BrowserError> {
-        let (tab_id, _operation) = self.operation(&params.handle).await?;
+        let (tab_id, _, _operation) = self.operation(&params.handle).await?;
         self.active(&params.handle)?;
         self.native(BridgeMethod::Close, TabParams { tab_id }).await?;
         self.revoke(tab_id);
@@ -594,8 +694,17 @@ fn blank_view(handle: BrowserHandle, state: HandoffState) -> PageView {
     }
 }
 
-fn clean(text: &str) -> String {
-    Sanitizer::sanitize_text(text, 2_048).0
+async fn resolve_host(host: &str, port: u16) -> Result<Vec<IpAddr>, BrowserError> {
+    let name = host.trim_end_matches('.');
+    if name == "localhost" || name.ends_with(".localhost") {
+        return Ok(vec![std::net::Ipv4Addr::LOCALHOST.into(), std::net::Ipv6Addr::LOCALHOST.into()]);
+    }
+    Ok(timeout(Duration::from_secs(3), tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| BrowserError::Timeout)?
+        .map_err(|_| BrowserError::PolicyDenied("could not resolve tab origin".into()))?
+        .map(|address| address.ip())
+        .collect())
 }
 
 fn unavailable() -> BrowserError {

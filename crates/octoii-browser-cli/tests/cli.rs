@@ -47,7 +47,7 @@ fn chrome_origin_argument_runs_native_host_without_a_wrapper() {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let hello = serde_json::to_vec(&json!({
-        "type":"event","event":{"kind":"extension_hello","version":1,"allowed_origins":[]},
+        "type":"event","event":{"kind":"extension_hello","version":octoii_browser_bridge::PROTOCOL_VERSION,"allowed_origins":[]},
     }))
     .unwrap();
     input.write_all(&u32::try_from(hello.len()).unwrap().to_le_bytes()).unwrap();

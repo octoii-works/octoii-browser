@@ -35,7 +35,8 @@ export class NativeLink {
   }
 
   event(event: BridgeEvent): void {
-    this.send({ type: "event", event });
+    const frame: BridgeFrame = { type: "event", event };
+    if (this.fits(frame)) this.send(frame);
   }
 
   async validate(params: { scope: "granted" | "lending"; url: string } |
@@ -86,6 +87,10 @@ export class NativeLink {
     this.port.postMessage(frame);
   }
 
+  private fits(frame: BridgeFrame): boolean {
+    return new TextEncoder().encode(JSON.stringify(frame)).length <= WIRE.bridge_max_frame;
+  }
+
   private request(method: Method, params: unknown): Promise<unknown> {
     const id = ++this.serial;
     return new Promise((resolve, reject) => {
@@ -121,7 +126,7 @@ export class NativeLink {
       try {
         const result = await this.dispatch(frame.method, frame.params);
         reply = { type: "response", id: frame.id, ok: true, result };
-        if (new TextEncoder().encode(JSON.stringify(reply)).length > WIRE.bridge_max_frame) {
+        if (!this.fits(reply)) {
           throw new BridgeFailure({ code: "payload_too_large" });
         }
       } catch (error) {
