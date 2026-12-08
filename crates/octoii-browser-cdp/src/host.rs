@@ -49,6 +49,9 @@ pub struct HostOptions {
     pub uploads: UploadPolicy,
     pub max_tabs_per_session: usize,
     pub download_directory: Option<PathBuf>,
+    /// Allow macOS Chromium to create APFS code-sign app bundle clones.
+    /// Disabled by default so isolated Host runs cannot leak orphaned clones.
+    pub allow_mac_code_sign_clone: bool,
 }
 
 impl Default for HostOptions {
@@ -61,6 +64,7 @@ impl Default for HostOptions {
             uploads: UploadPolicy::default(),
             max_tabs_per_session: TabQuota::DEFAULT_LIMIT,
             download_directory: None,
+            allow_mac_code_sign_clone: false,
         }
     }
 }
@@ -266,7 +270,7 @@ impl HostProcess {
         let egress = EgressProxy::start(policy.clone()).await?;
         let credentials = egress.credentials();
         let downloads = Downloads::new(&options.data_directory, options.download_directory.as_deref())?;
-        let (process, reader, writer) = ChromiumProcess::launch(binary, &options.profile, &options.data_directory, egress.addr())?;
+        let (process, reader, writer) = ChromiumProcess::launch(binary, &options, egress.addr())?;
         let (pipe, messages) = Pipe::new(reader, writer);
         let pipe = Arc::new(pipe);
         pipe.call(None, "Browser.getVersion", json!({})).await?;

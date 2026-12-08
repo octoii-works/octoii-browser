@@ -23,7 +23,7 @@ For local sites, pass `--allow-loopback-port 3000`. Repeat `--allow-origin` for 
 
 File uploads are disabled by default. To allow files from a directory, pass `--allow-upload-dir /absolute/path` to the Host MCP server or the explicit `native-host` command. Repeat the flag for additional directories. A symlink to a file outside those directories is denied. For Native Messaging launched by Chrome, set `OCTOII_BROWSER_UPLOAD_DIRS` to a colon-separated directory list in Chrome's launch environment.
 
-By default, each open creates an isolated Chromium browser context. Pass `--profile work` to reuse a separate named profile across restarts. Chromium can use ordinary session cookies, HTTP streaming, and WebSockets through the authenticated egress proxy. Downloads are written to private application storage and returned with size and BLAKE3 metadata. Use `--download-dir <dir>` to select private Host download storage.
+By default, each open creates an isolated Chromium browser context. Pass `--profile work` to reuse a separate named profile across restarts. On macOS, Host disables Chromium's APFS app-bundle code-sign cloning by default (`--disable-features=MacAppCodeSignClone`) to prevent orphaned clones; pass `--allow-mac-code-sign-clone` to restore Chromium's default behavior. Chromium can use ordinary session cookies, HTTP streaming, and WebSockets through the authenticated egress proxy. Downloads are written to private application storage and returned with size and BLAKE3 metadata. Use `--download-dir <dir>` to select private Host download storage.
 
 ## UserBrowser
 

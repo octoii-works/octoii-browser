@@ -62,6 +62,9 @@ enum Command {
         download_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 8, value_parser = tab_limit)]
         max_tabs_per_session: usize,
+        /// Allow macOS Chromium to create APFS code-sign app clones (disabled by default for Host).
+        #[arg(long)]
+        allow_mac_code_sign_clone: bool,
         #[command(flatten)]
         mcp: McpArgs,
         #[command(flatten)]
@@ -305,6 +308,7 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
             approved_eval_files,
             download_dir,
             max_tabs_per_session,
+            allow_mac_code_sign_clone,
             mcp: rpc,
             policy,
         } => {
@@ -318,6 +322,7 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
                 approved_eval_digests,
                 download_directory: download_dir,
                 max_tabs_per_session,
+                allow_mac_code_sign_clone,
                 uploads,
                 ..HostOptions::default()
             };
@@ -377,6 +382,7 @@ async fn mcp(
         || options.uploads.is_enabled()
         || options.download_directory.is_some()
         || options.max_tabs_per_session != HostOptions::default().max_tabs_per_session
+        || options.allow_mac_code_sign_clone
         || policy.mode != OriginMode::AllowlistOnly
         || !policy.allowed_origins.is_empty()
         || !policy.allowed_loopback_ports.is_empty()

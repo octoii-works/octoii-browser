@@ -20,6 +20,8 @@ use octoii_browser_core::{BrowserError, ProfileMode};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
+use crate::HostOptions;
+
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const CHROMIUM_APPS: &[(&str, &str)] = &[
     ("Google Chrome", "Google Chrome"),
@@ -240,25 +242,24 @@ pub(crate) struct ChromiumProcess {
 impl ChromiumProcess {
     pub(crate) fn launch(
         binary: &Path,
-        mode: &ProfileMode,
-        app_data: &Path,
+        options: &HostOptions,
         proxy: SocketAddr,
     ) -> Result<(Self, tokio::fs::File, tokio::fs::File), BrowserError> {
-        mode.validate()?;
-        let root = match mode {
-            ProfileMode::Named(_) => app_data.join("profiles"),
+        options.profile.validate()?;
+        let root = match &options.profile {
+            ProfileMode::Named(_) => options.data_directory.join("profiles"),
             ProfileMode::Ephemeral => {
                 // SAFETY: geteuid has no arguments and no side effects.
                 let uid = unsafe { libc::geteuid() };
                 env::temp_dir().join(format!("octoii-browser-profiles-{uid}"))
             }
         };
-        Self::spawn(binary, &root, mode, proxy)
+        Self::spawn(binary, &root, options, proxy)
             .map_err(|error| BrowserError::BackendUnavailable(format!("could not start isolated Chromium ({})", error.kind())))
     }
 
-    fn spawn(binary: &Path, root: &Path, mode: &ProfileMode, proxy: SocketAddr) -> io::Result<(Self, tokio::fs::File, tokio::fs::File)> {
-        let profile = ProfileLease::create(root, mode)?;
+    fn spawn(binary: &Path, root: &Path, options: &HostOptions, proxy: SocketAddr) -> io::Result<(Self, tokio::fs::File, tokio::fs::File)> {
+        let profile = ProfileLease::create(root, &options.profile)?;
         let dir = profile.directory.path();
         let (browser_read, host_write) = io::pipe()?;
         let (host_read, browser_write) = io::pipe()?;
@@ -274,7 +275,7 @@ impl ChromiumProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .args(chromium_args(dir, proxy));
+            .args(chromium_args(dir, proxy, options));
         // SAFETY: Only async-signal-safe operations run after fork. Sources are distinct
         // CLOEXEC descriptors above 4, so dup2 cannot overwrite either source.
         unsafe {
@@ -313,10 +314,10 @@ impl ChromiumProcess {
     }
 }
 
-fn chromium_args(dir: &Path, proxy: SocketAddr) -> Vec<OsString> {
+fn chromium_args(dir: &Path, proxy: SocketAddr, options: &HostOptions) -> Vec<OsString> {
     let mut dir_arg = OsString::from("--user-data-dir=");
     dir_arg.push(dir);
-    [
+    let mut args: Vec<OsString> = [
         "--headless=new",
         "--remote-debugging-pipe",
         "--no-first-run",
@@ -339,8 +340,12 @@ fn chromium_args(dir: &Path, proxy: SocketAddr) -> Vec<OsString> {
     ]
     .into_iter()
     .map(OsString::from)
-    .chain([dir_arg, format!("--proxy-server=http://{proxy}").into(), "about:blank".into()])
-    .collect()
+    .collect();
+    if cfg!(target_os = "macos") && !options.allow_mac_code_sign_clone {
+        args.push(OsString::from("--disable-features=MacAppCodeSignClone"));
+    }
+    args.extend([dir_arg, format!("--proxy-server=http://{proxy}").into(), "about:blank".into()]);
+    args
 }
 
 impl Drop for ChromiumProcess {
@@ -436,10 +441,23 @@ mod tests {
         let url = format!("http://{}", proxy.addr());
         let challenge = serde_json::json!({"source":"Proxy","origin":url});
         let auth = proxy.credentials().auth_response(&challenge);
-        let arguments = chromium_args(Path::new("/tmp/octoii-fixture"), proxy.addr());
+        let arguments = chromium_args(Path::new("/tmp/octoii-fixture"), proxy.addr(), &HostOptions::default());
         let arguments: Vec<_> = arguments.iter().map(|argument| argument.to_string_lossy()).collect();
         assert!(arguments.iter().any(|arg| arg == "--remote-debugging-pipe"));
         assert!(arguments.iter().any(|arg| arg == &format!("--proxy-server={url}")));
+        assert_eq!(
+            arguments.iter().any(|arg| arg == "--disable-features=MacAppCodeSignClone"),
+            cfg!(target_os = "macos")
+        );
+        let opted_in = chromium_args(
+            Path::new("/tmp/octoii-fixture"),
+            proxy.addr(),
+            &HostOptions {
+                allow_mac_code_sign_clone: true,
+                ..HostOptions::default()
+            },
+        );
+        assert!(!opted_in.iter().any(|arg| arg == "--disable-features=MacAppCodeSignClone"));
         for arg in arguments {
             assert!(!arg.starts_with("--remote-debugging-port"));
             for credential in ["username", "password"] {
