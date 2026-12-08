@@ -1,0 +1,4 @@
+/target/
+/extension/dist/
+/extension/node_modules/
+.DS_Store

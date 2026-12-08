@@ -1,0 +1,29 @@
+[package]
+name = "octoii-browser-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish.workspace = true
+description = "Unified CLI, MCP server, Native Messaging host, and setup tool for octoii-browser."
+
+[[bin]]
+name = "octoii-browser"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+octoii-browser-bridge.workspace = true
+octoii-browser-cdp.workspace = true
+octoii-browser-core.workspace = true
+octoii-browser-mcp.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true
