@@ -27,6 +27,15 @@ impl<T: CdpTransport> CdpPage<T> {
                     .await?;
             }
             BrowserAction::Wait { condition, timeout_ms } => self.wait(condition, timeout_ms).await?,
+            BrowserAction::Upload { ref_id, paths } => {
+                let paths = self.uploads.authorize(&paths).await?;
+                let document = self.document().await?;
+                let node = self.node(&document, &ref_id)?;
+                self.guard_input(&node).await?;
+                let node = self.node(&document, &ref_id)?;
+                self.call("DOM.setFileInputFiles", json!({"backendNodeId":node.backend_id,"files":paths}))
+                    .await?;
+            }
             action => {
                 let should_settle = matches!(&action, BrowserAction::Click { .. } | BrowserAction::Type { submit: true, .. })
                     || matches!(&action, BrowserAction::Press { key, .. } if key == "Enter");
@@ -57,10 +66,10 @@ impl<T: CdpTransport> CdpPage<T> {
                 submit,
             } => {
                 let node = self.node(document, &ref_id)?;
-                self.guard_input(node).await?;
+                self.guard_input(&node).await?;
                 self.call("DOM.focus", json!({"backendNodeId":node.backend_id})).await?;
                 if clear_first {
-                    self.element_function(node,
+                    self.element_function(&node,
                         "function(){ if (typeof this.select === 'function') { this.select(); } else if (this.isContentEditable) { getSelection().selectAllChildren(this); } else { throw new Error(); } }",
                         vec![],
                     ).await?;
@@ -89,7 +98,7 @@ impl<T: CdpTransport> CdpPage<T> {
             }
             BrowserAction::Select { ref_id, values } => {
                 let node = self.node(document, &ref_id)?;
-                self.element_function(node,
+                self.element_function(&node,
                     "function(values){if (!(this instanceof HTMLSelectElement)) throw new Error(); if (!values.every(value => Array.from(this.options).some(option => option.value === value && !option.disabled))) throw new Error(); this.selectedIndex = -1; for (const option of this.options) option.selected = values.includes(option.value); this.dispatchEvent(new Event('input',{bubbles:true})); this.dispatchEvent(new Event('change',{bubbles:true}));}",
                     vec![json!(values)],
                 ).await?;
@@ -102,16 +111,11 @@ impl<T: CdpTransport> CdpPage<T> {
             BrowserAction::Scroll { delta_x, delta_y, ref_id } => {
                 if let Some(reference) = ref_id {
                     let node = self.node(document, &reference)?;
-                    self.element_function(node, "function(x,y){this.scrollBy(x,y);}", vec![json!(delta_x), json!(delta_y)])
+                    self.element_function(&node, "function(x,y){this.scrollBy(x,y);}", vec![json!(delta_x), json!(delta_y)])
                         .await?;
                 } else {
                     self.evaluate(document.context, &format!("scrollBy({delta_x},{delta_y})")).await?;
                 }
-            }
-            BrowserAction::Upload { ref_id, paths } => {
-                let node = self.node(document, &ref_id)?;
-                self.call("DOM.setFileInputFiles", json!({"backendNodeId":node.backend_id,"files":paths}))
-                    .await?;
             }
             BrowserAction::Eval { script, .. } => {
                 if matches!(self.scope, crate::PageScope::Leased(_)) {
@@ -144,7 +148,7 @@ impl<T: CdpTransport> CdpPage<T> {
 
     async fn click(&self, document: &Document, reference: &str, button: MouseButton, count: u8) -> Result<(), BrowserError> {
         let node = self.node(document, reference)?;
-        self.guard_input(node).await?;
+        self.guard_input(&node).await?;
         let (x, y) = self.point(document, reference).await?;
         let button = match button {
             MouseButton::Left => "left",
@@ -170,7 +174,7 @@ impl<T: CdpTransport> CdpPage<T> {
         self.call("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": node.backend_id}))
             .await
             .map_err(|_| BrowserError::ElementObscured(reference.into()))?;
-        let geometry = self.element_function(node, crate::snapshot::ELEMENT_GEOMETRY, vec![]).await?;
+        let geometry = self.element_function(&node, crate::snapshot::ELEMENT_GEOMETRY, vec![]).await?;
         let (x, y) = geometry["x"]
             .as_f64()
             .zip(geometry["y"].as_f64())
@@ -182,24 +186,24 @@ impl<T: CdpTransport> CdpPage<T> {
         let hit_id = hit["backendNodeId"]
             .as_u64()
             .ok_or_else(|| BrowserError::ElementObscured(reference.into()))?;
-        if hit_id != node.backend_id
-            && !self
-                .contains(
-                    node,
-                    ElementRef {
-                        backend_id: hit_id,
-                        ..node
-                    },
-                )
-                .await?
-        {
+        if hit["frameId"].as_str().is_some_and(|frame| frame != node.frame_id.as_ref()) {
             return Err(BrowserError::ElementObscured(reference.into()));
+        }
+        if hit_id != node.backend_id {
+            self.check_hit(&node, hit_id, reference).await?;
         }
         Ok((x, y))
     }
 
-    async fn contains(&self, node: ElementRef, hit: ElementRef) -> Result<bool, BrowserError> {
-        let object = self.resolve_node(hit).await?;
+    async fn check_hit(&self, node: &ElementRef, hit_id: u64, reference: &str) -> Result<(), BrowserError> {
+        let hit = ElementRef {
+            backend_id: hit_id,
+            ..node.clone()
+        };
+        let object = self
+            .resolve_node(&hit, "octoii-action")
+            .await
+            .map_err(|_| BrowserError::ElementObscured(reference.into()))?;
         let result = self
             .call_on_element(
                 node,
@@ -208,25 +212,28 @@ impl<T: CdpTransport> CdpPage<T> {
             )
             .await;
         self.release_object(&object).await;
-        Ok(result? == true)
+        if result? != true {
+            return Err(BrowserError::ElementObscured(reference.into()));
+        }
+        Ok(())
     }
 
-    async fn guard_input(&self, node: ElementRef) -> Result<(), BrowserError> {
+    async fn guard_input(&self, node: &ElementRef) -> Result<(), BrowserError> {
         let function = format!("function(){{return ({HANDOFF_REASON})(this);}}");
         require_human(&self.element_function(node, &function, vec![]).await?)
     }
 
-    pub(crate) async fn element_function(&self, node: ElementRef, function: &str, params: Vec<Value>) -> Result<Value, BrowserError> {
+    pub(crate) async fn element_function(&self, node: &ElementRef, function: &str, params: Vec<Value>) -> Result<Value, BrowserError> {
         let arguments = params.into_iter().map(|value| json!({"value":value})).collect();
         self.call_on_element(node, function, arguments).await
     }
 
-    async fn resolve_node(&self, node: ElementRef) -> Result<String, BrowserError> {
+    pub(crate) async fn resolve_node(&self, node: &ElementRef, group: &str) -> Result<String, BrowserError> {
         let result = self
             .call(
                 "DOM.resolveNode",
                 json!({
-                    "backendNodeId":node.backend_id, "executionContextId":node.context, "objectGroup":"octoii-action",
+                    "backendNodeId":node.backend_id, "executionContextId":node.context, "objectGroup":group,
                 }),
             )
             .await
@@ -237,8 +244,8 @@ impl<T: CdpTransport> CdpPage<T> {
             .ok_or(BrowserError::StaleElementRef)
     }
 
-    async fn call_on_element(&self, node: ElementRef, function: &str, arguments: Vec<Value>) -> Result<Value, BrowserError> {
-        let object = self.resolve_node(node).await?;
+    async fn call_on_element(&self, node: &ElementRef, function: &str, arguments: Vec<Value>) -> Result<Value, BrowserError> {
+        let object = self.resolve_node(node, "octoii-action").await?;
         let outcome = self
             .call(
                 "Runtime.callFunctionOn",

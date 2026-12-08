@@ -1,9 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
+use futures_util::{StreamExt as _, stream};
 use octoii_browser_core::{A11yCandidate, A11yNode, BrowserError, ObserveRequest, Sanitizer, compress_a11y};
 use serde_json::{Value, json};
 
-use crate::page::{CdpPage, CdpTransport, Document, ElementRef};
+use crate::page::{CdpPage, CdpTransport, Document, ElementRef, runtime_result};
+
+const SNAPSHOT_OBJECTS: &str = "octoii-snapshot";
+const RESOLVE_CONCURRENCY: usize = 16;
 
 pub(crate) const OBSERVE_PAGE: &str = r"
     function(includeText) {
@@ -128,21 +135,14 @@ impl<T: CdpTransport> CdpPage<T> {
         self.frame_tree(document, &mut nodes, &mut refs).await?;
         let (mut a11y, truncated) = compress_a11y(nodes, request.max_a11y_nodes);
         let mut marks = Vec::new();
-        for node in &mut a11y {
-            let Some(reference) = refs.get(&node.ref_id) else {
-                node.value = None;
-                continue;
-            };
-            let Ok(geometry) = self.element_function(*reference, ELEMENT_GEOMETRY, vec![]).await else {
-                node.value = None;
-                continue;
-            };
+        let geometry = self.measure_nodes(&a11y, &refs).await;
+        for (node, geometry) in a11y.iter_mut().zip(geometry) {
             node.in_viewport = geometry["visible"] == true;
             if geometry["sensitive"] != false {
                 node.value = None;
             }
             if request.annotate_screenshot && node.interactive && node.in_viewport {
-                marks.push(json!({"ref_id":node.ref_id, "left":geometry["left"], "top":geometry["top"]}));
+                marks.push(json!({"ref_id":node.ref_id,"left":geometry["left"],"top":geometry["top"]}));
             }
         }
         let observed: HashSet<_> = a11y.iter().map(|node| node.ref_id.as_str()).collect();
@@ -153,6 +153,64 @@ impl<T: CdpTransport> CdpPage<T> {
             truncated,
             marks: json!(marks),
         })
+    }
+
+    async fn measure_nodes(&self, nodes: &[A11yNode], refs: &HashMap<String, ElementRef>) -> Vec<Value> {
+        let mut geometry = vec![Value::Null; nodes.len()];
+        let mut frames = BTreeMap::<u64, Vec<_>>::new();
+        for (index, node) in nodes.iter().enumerate() {
+            if let Some(reference) = refs.get(&node.ref_id) {
+                frames.entry(reference.context).or_default().push((index, reference.clone()));
+            }
+        }
+        if frames.is_empty() {
+            return geometry;
+        }
+        for (context, references) in frames {
+            let measured = self.measure_frame(context, references).await;
+            for (index, value) in measured {
+                geometry[index] = value;
+            }
+        }
+        let _ = self
+            .call("Runtime.releaseObjectGroup", json!({"objectGroup":SNAPSHOT_OBJECTS}))
+            .await;
+        geometry
+    }
+
+    async fn measure_frame(&self, context: u64, references: Vec<(usize, ElementRef)>) -> Vec<(usize, Value)> {
+        let resolved: Vec<_> = stream::iter(references)
+            .map(|(index, reference)| -> octoii_browser_core::BoxFuture<'_, Option<(usize, Value)>> {
+                Box::pin(async move {
+                    self.resolve_node(&reference, SNAPSHOT_OBJECTS)
+                        .await
+                        .ok()
+                        .map(|object| (index, json!({"objectId":object})))
+                })
+            })
+            .buffer_unordered(RESOLVE_CONCURRENCY)
+            .collect()
+            .await;
+        let resolved = resolved.into_iter().flatten();
+        let (indices, arguments): (Vec<_>, Vec<_>) = resolved.unzip();
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        let function = format!("function(...nodes){{const measure={ELEMENT_GEOMETRY};return nodes.map(node=>measure.call(node));}}");
+        let response = self
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "executionContextId":context,"functionDeclaration":function,"arguments":arguments,"returnByValue":true,
+                }),
+            )
+            .await
+            .and_then(runtime_result);
+        if let Ok(Value::Array(values)) = response {
+            indices.into_iter().zip(values).collect()
+        } else {
+            Vec::new()
+        }
     }
 
     async fn frame_tree(
@@ -187,6 +245,7 @@ impl<T: CdpTransport> CdpPage<T> {
             .await?;
         let Some(ax) = result["nodes"].as_array() else { return Ok(()) };
         let start = nodes.len();
+        let frame_id: Arc<str> = Arc::from(document.frame_id.as_str());
         let indices: HashMap<_, _> = ax
             .iter()
             .enumerate()
@@ -201,6 +260,7 @@ impl<T: CdpTransport> CdpPage<T> {
                     ElementRef {
                         backend_id,
                         context: document.context,
+                        frame_id: frame_id.clone(),
                     },
                 );
             }

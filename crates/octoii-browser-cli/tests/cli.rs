@@ -75,6 +75,25 @@ fn chrome_origin_argument_runs_native_host_without_a_wrapper() {
 }
 
 #[test]
+fn upload_directory_flag_validates_operator_configuration_at_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let valid = Command::new(CLI)
+        .env("OCTOII_BROWSER_CHROME_BIN", "/usr/bin/true")
+        .args(["mcp", "--backend", "host", "--allow-upload-dir"])
+        .arg(directory.path())
+        .output()
+        .unwrap();
+    assert!(valid.status.success());
+    let invalid = Command::new(CLI)
+        .args(["native-host", "--allow-upload-dir"])
+        .arg(directory.path().join("missing"))
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("upload directories"));
+}
+
+#[test]
 fn host_profile_private_network_and_eval_flags_reach_mcp() {
     let valid = Command::new(CLI)
         .env("OCTOII_BROWSER_CHROME_BIN", "/usr/bin/true")

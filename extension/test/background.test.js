@@ -387,3 +387,38 @@ test("only a child ending at the attached opener's exact origin is grouped and a
   assert.deepEqual(f.attached, new Set([6]));
   assert.equal(f.operations.some(([, id]) => id === 7), false);
 });
+
+test("context-bound node handles and cleanup do not repeat the frame tree during a large snapshot", async () => {
+  const f = await fixture();
+  assert.equal((await f.popup({ kind: "lend", tab_id: 2 })).ok, true);
+  const elements = 96;
+  f.hooks.command = (_id, method, params) => {
+    if (method === "DOM.resolveNode") {
+      return { object: { objectId: String(params.backendNodeId), description: "not part of the handle" } };
+    }
+    return {};
+  };
+  const before = f.operations.length;
+  const handles = await Promise.all(Array.from({ length: elements }, (_, index) => f.call("cdp.call", {
+    tab_id: 2, command: "DOM.resolveNode",
+    params: { backendNodeId: index + 1, executionContextId: 1, objectGroup: "octoii-snapshot" },
+  })));
+  assert.deepEqual(handles[0].result, { object: { objectId: "1" } });
+  assert.equal(handles.every((reply) => reply.ok), true);
+  assert.equal((await f.call("cdp.call", {
+    tab_id: 2, command: "Runtime.callFunctionOn",
+    params: { executionContextId: 1, arguments: handles.map(({ result }) => result.object) },
+  })).ok, true);
+  for (const [command, params] of [
+    ["Runtime.releaseObjectGroup", { objectGroup: "octoii-snapshot" }],
+    ["Runtime.releaseObject", { objectId: "1" }],
+  ]) {
+    assert.equal((await f.call("cdp.call", { tab_id: 2, command, params })).ok, true);
+  }
+  const commands = f.operations.slice(before).filter(([kind]) => kind === "command");
+  assert.equal(commands.filter(([, , method]) => method === "DOM.resolveNode").length, elements);
+  assert.equal(commands.filter(([, , method]) => method === "Page.getFrameTree").length, 2);
+  assert.equal((await f.call("cdp.call", {
+    tab_id: 2, command: "DOM.resolveNode", params: { backendNodeId: 1 },
+  })).error.code, "policy_denied");
+});

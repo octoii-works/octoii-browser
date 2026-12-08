@@ -7,6 +7,7 @@ mod page;
 mod pipe;
 mod process;
 mod snapshot;
+mod upload;
 
 use octoii_browser_core::BrowserError;
 use serde_json::Value;
@@ -14,6 +15,7 @@ use serde_json::Value;
 pub use host::{HostBackend, HostOptions};
 pub use page::{CdpPage, CdpTransport, PageScope};
 pub use process::discover_chromium;
+pub use upload::UploadPolicy;
 
 fn string_field<'a>(value: &'a Value, field: &'static str) -> Result<&'a str, BrowserError> {
     value[field]

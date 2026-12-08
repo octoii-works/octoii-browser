@@ -24,6 +24,7 @@ export const METHODS = [
   "Runtime.evaluate",
   "Runtime.callFunctionOn",
   "Runtime.releaseObject",
+  "Runtime.releaseObjectGroup",
   "Input.dispatchMouseEvent",
   "Input.dispatchKeyEvent",
   "Input.insertText",

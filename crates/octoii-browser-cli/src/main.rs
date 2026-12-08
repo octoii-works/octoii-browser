@@ -6,7 +6,7 @@ use std::{env, error::Error, ffi::OsString, path::PathBuf, process::ExitCode, sy
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use octoii_browser_bridge::{BridgeClient, BridgeDaemon, socket_path};
-use octoii_browser_cdp::{HostBackend, HostOptions, discover_chromium};
+use octoii_browser_cdp::{HostBackend, HostOptions, UploadPolicy, discover_chromium};
 use octoii_browser_core::{
     BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, ObserveRequest,
     OpenRequest, OriginMode, OriginPattern, OriginPolicy, ProfileMode, Viewport, eval_digest,
@@ -112,21 +112,26 @@ struct Policy {
     /// Permit RFC1918 and IPv6 ULA addresses under the configured origin policy.
     #[arg(long)]
     allow_private_network: bool,
+    /// Permit uploads from this directory. Repeat to approve more than one.
+    #[arg(long = "allow-upload-dir")]
+    upload_dirs: Vec<PathBuf>,
 }
 
-impl From<Policy> for OriginPolicy {
-    fn from(policy: Policy) -> Self {
-        Self {
-            mode: if policy.allow_public_internet {
+impl Policy {
+    fn resolve(self) -> Result<(OriginPolicy, UploadPolicy), BrowserError> {
+        let uploads = UploadPolicy::new(&self.upload_dirs)?;
+        let origin = OriginPolicy {
+            mode: if self.allow_public_internet {
                 OriginMode::PublicInternet
             } else {
                 OriginMode::AllowlistOnly
             },
-            allowed_origins: policy.origins,
-            allowed_loopback_ports: policy.loopback_ports.into_iter().collect(),
-            allow_private_network: policy.allow_private_network,
-            ..Self::default()
-        }
+            allowed_origins: self.origins,
+            allowed_loopback_ports: self.loopback_ports.into_iter().collect(),
+            allow_private_network: self.allow_private_network,
+            ..OriginPolicy::default()
+        };
+        Ok((origin, uploads))
     }
 }
 
@@ -146,7 +151,9 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
         && origin.starts_with("chrome-extension://")
     {
         setup::verify_chrome_origin(origin)?;
-        return native_host(None, OriginPolicy::default()).await;
+        let upload_dirs = env::var_os("OCTOII_BROWSER_UPLOAD_DIRS");
+        let directories: Vec<_> = upload_dirs.as_ref().into_iter().flat_map(env::split_paths).collect();
+        return native_host(None, OriginPolicy::default(), UploadPolicy::new(&directories)?).await;
     }
     let Cli { socket, json, command } = Cli::parse_from(arguments);
     match command {
@@ -156,14 +163,19 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
             approved_eval_digests,
             policy,
         } => {
+            let (policy, uploads) = policy.resolve()?;
             let options = HostOptions {
                 profile: profile.map_or(ProfileMode::Ephemeral, ProfileMode::Named),
                 approved_eval_digests: approved_eval_digests.into_iter().collect(),
+                uploads,
                 ..HostOptions::default()
             };
-            mcp(socket, backend, policy.into(), options).await
+            mcp(socket, backend, policy, options).await
         }
-        Command::NativeHost { policy } => native_host(socket, policy.into()).await,
+        Command::NativeHost { policy } => {
+            let (policy, uploads) = policy.resolve()?;
+            native_host(socket, policy, uploads).await
+        }
         Command::Setup(options) => print(setup::register(options)?, json),
         Command::Doctor => doctor(socket, json).await,
         Command::EvalDigest { script } => {
@@ -181,6 +193,7 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
 async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy, options: HostOptions) -> CliResult<()> {
     let host_settings = options.profile != ProfileMode::Ephemeral
         || !options.approved_eval_digests.is_empty()
+        || options.uploads.is_enabled()
         || policy.mode != OriginMode::AllowlistOnly
         || !policy.allowed_origins.is_empty()
         || !policy.allowed_loopback_ports.is_empty()
@@ -188,7 +201,9 @@ async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy, op
     let user = match backend {
         Backend::User => {
             if host_settings {
-                return Err(BrowserError::PolicyDenied("configure UserBrowser origin policy on the native host".into()).into());
+                return Err(
+                    BrowserError::PolicyDenied("configure UserBrowser origin and upload policies on the native host".into()).into(),
+                );
             }
             Some(BridgeClient::new(socket_path(socket)?))
         }
@@ -214,9 +229,9 @@ async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy, op
     Ok(())
 }
 
-async fn native_host(socket: Option<PathBuf>, policy: OriginPolicy) -> CliResult<()> {
+async fn native_host(socket: Option<PathBuf>, policy: OriginPolicy, uploads: UploadPolicy) -> CliResult<()> {
     let socket = socket_path(socket)?;
-    BridgeDaemon::bind(&socket, policy)?
+    BridgeDaemon::bind(&socket, policy, uploads)?
         .serve(tokio::io::stdin(), tokio::io::stdout())
         .await?;
     Ok(())

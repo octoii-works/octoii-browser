@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use octoii_browser_cdp::{CdpPage, CdpTransport};
+use octoii_browser_cdp::{CdpPage, CdpTransport, UploadPolicy};
 use octoii_browser_core::{
     BoxFuture, BrowserAction, BrowserError, BrowserHandle, BrowserLocation, CdpMethodPolicy, DiagnosticsBatch, HandoffRequest,
     HandoffResolution, HandoffState, ObserveRequest, OpenRequest, OriginMode, OriginPolicy, PageView, Sanitizer, Viewport,
@@ -44,6 +44,7 @@ pub struct BridgeDaemon {
     socket: BoundSocket,
     policy: OriginPolicy,
     grants: OriginGrants,
+    uploads: UploadPolicy,
 }
 
 #[derive(Debug)]
@@ -51,6 +52,7 @@ struct Session {
     baseline: OriginPolicy,
     approved: Mutex<BTreeSet<String>>,
     grants: OriginGrants,
+    uploads: UploadPolicy,
     ready: AtomicBool,
     requests: mpsc::Sender<BridgeFrame>,
     replies: Replies,
@@ -106,11 +108,12 @@ enum Scope {
 impl BridgeDaemon {
     /// # Errors
     /// Returns an error if the socket cannot be bound securely.
-    pub fn bind(path: &Path, policy: OriginPolicy) -> Result<Self, BrowserError> {
+    pub fn bind(path: &Path, policy: OriginPolicy, uploads: UploadPolicy) -> Result<Self, BrowserError> {
         Ok(Self {
             socket: BoundSocket::bind(path)?,
             policy,
             grants: OriginGrants::default(),
+            uploads,
         })
     }
 
@@ -130,6 +133,7 @@ impl BridgeDaemon {
             baseline: self.policy,
             approved: Mutex::default(),
             grants: self.grants,
+            uploads: self.uploads,
             ready: AtomicBool::new(false),
             requests,
             replies: Replies::default(),
@@ -294,7 +298,8 @@ impl Session {
                 matches!(lease.kind, TabLeaseKind::UserLent)
             }
         };
-        if !lends {
+        let apply_baseline = !lends && self.baseline != OriginPolicy::default();
+        if apply_baseline {
             let mut policy = self.baseline.clone();
             if policy.mode != OriginMode::PublicInternet && policy.allowed_origins.is_empty() {
                 policy.allowed_origins.push(origin.ascii_serialization().parse()?);
@@ -303,10 +308,10 @@ impl Session {
         }
         if let Some(Host::Domain(host)) = url.host() {
             let ips = resolve_host(host, url.port_or_known_default().ok_or(BrowserError::InvalidUrl)?).await?;
-            if lends {
-                self.baseline.check_user_lent_ips(&ips)?;
-            } else {
+            if apply_baseline {
                 self.baseline.check_resolved_ips(&url, &ips)?;
+            } else {
+                self.baseline.check_user_lent_ips(&ips)?;
             }
         }
         Ok(url)
@@ -389,7 +394,7 @@ impl Session {
             .leases
             .lock()
             .expect("tab leases")
-            .insert_lent(tab_id, origin, self.transport(tab_id))?;
+            .insert_lent(tab_id, origin, self.transport(tab_id), self.uploads.clone())?;
         self.finish_attach(tab_id, &page, None).await
     }
 
@@ -407,7 +412,7 @@ impl Session {
             .leases
             .lock()
             .expect("tab leases")
-            .insert_agent(id, ttl, origin, self.transport(id))?;
+            .insert_agent(id, ttl, origin, self.transport(id), self.uploads.clone())?;
         self.finish_attach(id, &page, None).await?;
         Ok(page)
     }
@@ -533,7 +538,7 @@ impl Session {
             .leases
             .lock()
             .expect("tab leases")
-            .insert_agent(id, ttl, origin, self.transport(id))?;
+            .insert_agent(id, ttl, origin, self.transport(id), self.uploads.clone())?;
         self.finish_attach(id, &page, viewport).await?;
         encode(page.handle())
     }

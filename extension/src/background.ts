@@ -323,6 +323,14 @@ async function callCdp(lease: Lease, { command, params }: CdpCall): Promise<obje
   const attachment = active(lease);
   if (!allowedMethods.has(command)) throw new BridgeFailure({ code: "policy_denied" });
   if (!params || typeof params !== "object" || Array.isArray(params)) throw new BridgeFailure({ code: "protocol" });
+  if (command === "Runtime.releaseObject" || command === "Runtime.releaseObjectGroup") {
+    await chrome.debugger.sendCommand({ tabId: lease.id }, command, params);
+    sameAttachment(lease, attachment);
+    return null;
+  }
+  if (command === "DOM.resolveNode") {
+    return resolveNode(lease, attachment, params);
+  }
   if (command === "Page.navigate") {
     const url = typeof params.url === "string" && httpUrl(params.url);
     if (!url || url.origin !== lease.origin || (params.frameId !== undefined && params.frameId !== attachment.frameId)) {
@@ -357,6 +365,25 @@ async function callCdp(lease: Lease, { command, params }: CdpCall): Promise<obje
     throw new BridgeFailure({ code: "stale_element_ref" });
   }
   return result ?? null;
+}
+
+async function resolveNode(lease: Lease, attachment: Attachment, params: Record<string, unknown>): Promise<object> {
+  // Only return an opaque handle tied to the isolated world. Calls that read
+  // the handle still check the frame and origin before returning their result.
+  if (!Number.isSafeInteger(params.executionContextId)) {
+    throw new BridgeFailure({ code: "policy_denied" });
+  }
+  const tab = await checkedTab(lease);
+  sameAttachment(lease, attachment);
+  if (tab.pendingUrl) throw new BridgeFailure({ code: "stale_element_ref" });
+  const revision = attachment.revision;
+  const result = record(await chrome.debugger.sendCommand({ tabId: lease.id }, "DOM.resolveNode", params));
+  sameAttachment(lease, attachment);
+  const objectId = record(result.object).objectId;
+  if (attachment.revision !== revision || typeof objectId !== "string") {
+    throw new BridgeFailure({ code: "stale_element_ref" });
+  }
+  return { object: { objectId } };
 }
 
 async function forwardEvent(lease: Lease, attachment: Attachment, method: string, params: object): Promise<void> {

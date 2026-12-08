@@ -57,7 +57,7 @@ impl OriginPattern {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OriginPolicy {
     pub mode: OriginMode,
     pub allowed_origins: Vec<OriginPattern>,

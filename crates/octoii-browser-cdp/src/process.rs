@@ -119,13 +119,6 @@ impl ProfileLease {
         if unsafe { libc::flock(record.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "Chromium profile already in use"));
         }
-        if matches!(mode, ProfileMode::Named(_))
-            && let Ok(previous) = serde_json::from_reader::<_, LeaseRecord>(&record)
-            && previous.pid != std::process::id()
-            && process_exists(previous.pid)
-        {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "Chromium profile process still exists"));
-        }
         let lease = Self { directory, record };
         lease.record_pid(std::process::id())?;
         Ok(lease)
@@ -184,6 +177,16 @@ impl ProfileLease {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for ProfileLease {
+    fn drop(&mut self) {
+        if matches!(self.directory, ProfileDirectory::Persistent(_)) {
+            // SAFETY: Unlock the live lease descriptor explicitly so a concurrent fork
+            // cannot keep the Named profile locked until its close-on-exec runs.
+            unsafe { libc::flock(self.record.as_raw_fd(), libc::LOCK_UN) };
+        }
     }
 }
 
@@ -370,6 +373,37 @@ pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_millis(350);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_profile_lease_uses_flock_even_with_a_live_pid_in_the_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("profiles");
+        let directory = root.join("named");
+        ensure_private_directory(&directory).unwrap();
+        let path = directory.join("lease.json");
+        let record = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path).unwrap();
+        // SAFETY: getppid reads the process ID of the test runner without side effects.
+        let unrelated_pid = u32::try_from(unsafe { libc::getppid() }).unwrap();
+        assert!(process_exists(unrelated_pid));
+        serde_json::to_writer(
+            record,
+            &LeaseRecord {
+                pid: unrelated_pid,
+                started_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        let mode = ProfileMode::Named("named".into());
+        let lease = ProfileLease::create(&root, &mode).unwrap();
+        let record: LeaseRecord = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert_eq!(record.pid, std::process::id());
+        assert_eq!(ProfileLease::create(&root, &mode).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let inherited_descriptor = lease.record.try_clone().unwrap();
+        drop(lease);
+        ProfileLease::create(&root, &mode).unwrap();
+        drop(inherited_descriptor);
+    }
 
     #[test]
     fn profile_lease_prunes_only_dead_private_profiles() {

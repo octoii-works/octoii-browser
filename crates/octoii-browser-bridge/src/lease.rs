@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::daemon::NativeTabTransport;
-use octoii_browser_cdp::{CdpPage, PageScope};
+use octoii_browser_cdp::{CdpPage, PageScope, UploadPolicy};
 use octoii_browser_core::{
     BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, HandoffResolution, HandoffState, Sanitizer,
 };
@@ -98,9 +98,10 @@ impl TabLeaseTable {
         ttl: Option<u64>,
         origin: Origin,
         transport: NativeTabTransport,
+        uploads: UploadPolicy,
     ) -> Result<Arc<CdpPage<NativeTabTransport>>, BrowserError> {
         let idle_ttl = ttl.map_or(DEFAULT_IDLE, |ttl| Duration::from_secs(ttl.clamp(1, 86_400)));
-        self.insert(tab_id, TabLeaseKind::AgentOwned { idle_ttl }, origin, transport)
+        self.insert(tab_id, TabLeaseKind::AgentOwned { idle_ttl }, origin, transport, uploads)
     }
 
     pub(crate) fn insert_lent(
@@ -108,8 +109,9 @@ impl TabLeaseTable {
         tab_id: i64,
         origin: Origin,
         transport: NativeTabTransport,
+        uploads: UploadPolicy,
     ) -> Result<Arc<CdpPage<NativeTabTransport>>, BrowserError> {
-        self.insert(tab_id, TabLeaseKind::UserLent, origin, transport)
+        self.insert(tab_id, TabLeaseKind::UserLent, origin, transport, uploads)
     }
 
     fn insert(
@@ -118,6 +120,7 @@ impl TabLeaseTable {
         kind: TabLeaseKind,
         origin: Origin,
         transport: NativeTabTransport,
+        uploads: UploadPolicy,
     ) -> Result<Arc<CdpPage<NativeTabTransport>>, BrowserError> {
         if tab_id < 0 || self.by_tab.contains_key(&tab_id) {
             return Err(BrowserError::Protocol("invalid or already leased browser tab".into()));
@@ -128,7 +131,7 @@ impl TabLeaseTable {
             target_id: tab_id.to_string(),
             created_at_ms: now_ms(),
         };
-        let page = Arc::new(CdpPage::new(handle, transport, PageScope::Leased(origin.clone())));
+        let page = Arc::new(CdpPage::new(handle, transport, PageScope::Leased(origin.clone()), uploads));
         self.by_tab.insert(
             tab_id,
             TabLease {

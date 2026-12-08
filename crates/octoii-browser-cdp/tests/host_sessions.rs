@@ -1,7 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use octoii_browser_cdp::{HostBackend, HostOptions, discover_chromium};
+use octoii_browser_cdp::{HostBackend, HostOptions, UploadPolicy, discover_chromium};
 use octoii_browser_core::{
     BrowserAction, BrowserBackend, BrowserError, BrowserLocation, MouseButton, ObserveRequest, OpenRequest, OriginPolicy, ProfileMode,
     WaitCondition,
@@ -26,8 +26,13 @@ async fn real_chromium_preserves_browser_sessions_and_isolates_contexts() {
     let url = format!("http://127.0.0.1:{port}");
     let mut policy = OriginPolicy::default();
     policy.allowed_loopback_ports.insert(port);
+    let uploads = root.path().join("uploads");
+    std::fs::create_dir(&uploads).unwrap();
+    let file = uploads.join("approved.txt");
+    std::fs::write(&file, b"synthetic file").unwrap();
     let options = HostOptions {
         data_directory: root.path().into(),
+        uploads: UploadPolicy::new(&[uploads]).unwrap(),
         ..HostOptions::default()
     };
     let request = |path: &str| OpenRequest {
@@ -61,7 +66,8 @@ async fn real_chromium_preserves_browser_sessions_and_isolates_contexts() {
             .unwrap()
             .contains("signed out")
     );
-    let stream = ephemeral.open(request("/stream")).await.unwrap();
+    let (stream, actions) = tokio::try_join!(ephemeral.open(request("/stream")), ephemeral.open(request("/actions"))).unwrap();
+    assert_eq!(ephemeral.list().await.unwrap().len(), 4);
     for text in ["websocket-ok", "sse-ok"] {
         ephemeral
             .act(
@@ -74,7 +80,8 @@ async fn real_chromium_preserves_browser_sessions_and_isolates_contexts() {
             .await
             .unwrap();
     }
-    exercise_artifacts(&ephemeral, request("/actions"), &url).await;
+    exercise_artifacts(&ephemeral, actions, &url).await;
+    exercise_upload(&ephemeral, request("/upload"), &file).await;
     ephemeral.shutdown().await;
 
     let options = HostOptions {
@@ -92,8 +99,7 @@ async fn real_chromium_preserves_browser_sessions_and_isolates_contexts() {
     server.abort();
 }
 
-async fn exercise_artifacts(host: &HostBackend, request: OpenRequest, url: &str) {
-    let tab = host.open(request).await.unwrap();
+async fn exercise_artifacts(host: &HostBackend, tab: octoii_browser_core::BrowserHandle, url: &str) {
     let view = host
         .observe(
             &tab,
@@ -123,6 +129,10 @@ async fn exercise_artifacts(host: &HostBackend, request: OpenRequest, url: &str)
         host.act(&tab, click("Covered")).await,
         Err(BrowserError::ElementObscured(_))
     ));
+    assert!(matches!(
+        host.act(&tab, click("Inside frame")).await,
+        Err(BrowserError::ElementObscured(_))
+    ));
     let popup = host.act(&tab, click("Popup")).await.unwrap().spawned_handle.unwrap();
     let observed = host.observe(&popup, ObserveRequest::default()).await.unwrap();
     assert!(observed.text.unwrap().contains("popup body"));
@@ -138,6 +148,22 @@ async fn exercise_artifacts(host: &HostBackend, request: OpenRequest, url: &str)
     let download = result.download.unwrap();
     assert_eq!(download.filename, "fixture.txt");
     assert_eq!(std::fs::read(download.path).unwrap(), b"download body");
+}
+
+async fn exercise_upload(host: &HostBackend, request: OpenRequest, file: &std::path::Path) {
+    let tab = host.open(request).await.unwrap();
+    let view = host.observe(&tab, ObserveRequest::default()).await.unwrap();
+    let upload = |label: &str| BrowserAction::Upload {
+        ref_id: view.a11y.iter().find(|node| node.name.contains(label)).unwrap().ref_id.clone(),
+        paths: vec![file.display().to_string()],
+    };
+    assert!(matches!(
+        host.act(&tab, upload("Protected fixture")).await,
+        Err(BrowserError::HandoffRequired(_))
+    ));
+    host.act(&tab, upload("Upload fixture")).await.unwrap();
+    let view = host.observe(&tab, ObserveRequest::default()).await.unwrap();
+    assert!(view.text.unwrap().contains("approved.txt"));
 }
 
 async fn fixture(site: TcpListener) {
@@ -174,7 +200,19 @@ async fn fixture(site: TcpListener) {
                     "",
                     r#"<!doctype html><button style="position:absolute;left:8px;top:8px">Covered</button>
                     <div style="position:absolute;left:0;top:0;width:100px;height:40px;z-index:1;background:white"></div>
-                    <a style="position:absolute;left:8px;top:80px" href="/popup" target="_blank" rel="opener">Popup</a>"#,
+                    <a style="position:absolute;left:8px;top:80px" href="/popup" target="_blank" rel="opener">Popup</a>
+                    <iframe style="position:absolute;left:8px;top:220px;width:200px;height:100px" src="/frame"></iframe>
+                    <div style="position:absolute;left:0;top:210px;width:230px;height:140px;z-index:1;background:white"></div>"#,
+                )
+            } else if request.starts_with("get /frame ") {
+                ("text/html", "", "<!doctype html><button>Inside frame</button>")
+            } else if request.starts_with("get /upload ") {
+                (
+                    "text/html",
+                    "",
+                    r#"<!doctype html><input type="file" aria-label="Upload fixture"
+                    onchange="document.querySelector('output').textContent=this.files[0].name"><output></output>
+                    <form><input type="password"><input type="file" aria-label="Protected fixture"></form>"#,
                 )
             } else if request.starts_with("get /popup ") {
                 ("text/html", "", "popup body")

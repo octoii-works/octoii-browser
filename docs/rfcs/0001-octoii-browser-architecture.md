@@ -161,7 +161,7 @@ octoii-browser/
 - `Select { ref_id: String, values: Vec<String> }`
 - `Hover { ref_id: String }`
 - `Scroll { delta_x: i32, delta_y: i32, ref_id: Option<String> }`
-- `Upload { ref_id: String, paths: Vec<String> }`
+- `Upload { ref_id: String, paths: Vec<String> }`：默认拒绝。宿主配置上传目录后，逐路径 canonicalize，仅向 Chromium 传入允许目录内的普通文件，并执行敏感表单检查。
 - `Resize { viewport: Viewport }`
 - `Dialog { accept: bool, prompt_text: Option<String> }`
 - `Wait { condition: WaitCondition, timeout_ms: Option<u64> }`（硬上限 `30_000` ms）
@@ -200,7 +200,7 @@ octoii-browser/
 4. **`UserLent` 显式借出规则（`check_user_lent_url(raw)`）**：
    - 当用户在日用 Chrome 弹窗主动点击 **`Lend this tab`** 时，该显式手势本身即构成对该单页精确 origin 的人工授权——允许借出企业内网（RFC1918）或本地管理台，**无需**提前在 CLI 预配 `--allow-origin` / `--allow-private-network`；
    - 但依然硬性拒绝非 `http`/`https` scheme、含内嵌凭据的 URL、以及云元数据/链路本地地址（`169.254.0.0/16`、`fe80::/10`、`0.0.0.0/8`、`::/128`）。
-   - Agent 主动调用 `browser.open` 创建的 `AgentOwned` 标签页依然严格受 `AllowedOrigins` 与扩展弹窗授权双重约束。
+   - `AgentOwned` 须由扩展弹窗或可信宿主批准精确 origin。默认 Native Messaging 策略允许通过借出地址检查的本地和内网站点。管理员配置的外部策略继续约束此类授权。
 
 ### 3.6 `Sanitizer`（确定性观测脱敏与有界截断）
 
@@ -219,7 +219,7 @@ octoii-browser/
   - `Page`: `enable`, `getFrameTree`, `createIsolatedWorld`, `navigate`, `reload`, `getNavigationHistory`, `navigateToHistoryEntry`, `captureScreenshot`, `handleJavaScriptDialog`, `setLifecycleEventsEnabled`, `stopLoading`
   - `DOM`: `enable`, `getDocument`, `describeNode`, `resolveNode`, `focus`, `getNodeForLocation`, `setFileInputFiles`, `scrollIntoViewIfNeeded`
   - `Accessibility`: `enable`, `getFullAXTree`
-  - `Runtime`: `enable`, `evaluate`, `callFunctionOn`, `releaseObject`
+  - `Runtime`: `enable`, `evaluate`, `callFunctionOn`, `releaseObject`, `releaseObjectGroup`
   - `Input`: `dispatchMouseEvent`, `dispatchKeyEvent`, `insertText`
   - `Network`: `enable`
   - `Emulation`: `setDeviceMetricsOverride`, `clearDeviceMetricsOverride`
@@ -262,6 +262,7 @@ pub trait CdpTransport: Send + Sync {
    - 通过 `Page.getFrameTree` 枚举顶层及同源/策略允许的 subframe，结合 `Accessibility.getFullAXTree(frameId)` 与 `DOM.describeNode(pierce: true)` 穿透 **Shadow DOM** 与允许源内的 **iframe**；
    - 调用 `octoii-browser-core` 的 A11y 语义压缩器裁剪结构噪声，并为每个节点计算 `in_viewport` 与唯一 `ref_id`（`e{epoch}-{n}`，映射到 `(frame_id, backend_node_id)`）；
    - 通过 `Page.createIsolatedWorld` 安全读取文档标题、正文文本与 `ViewportMetrics`（`scroll_x/y`, `scroll_width/height`），并校验 `location.href` 未发生 TOCTOU 跳转；
+   - 按 frame 有界并发解析可访问性句柄，随后批量读取几何与敏感字段状态，并成组释放句柄。扩展保留页面读写命令的 origin 与 document 复核。
    - **精准敏感字段脱敏**：仅对 `input[type="password"]`、`autocomplete` 含 `current-password` / `new-password` / `one-time-code` / `cc-*` 的输入框隐藏 `value`，普通文本框保留脱敏后的当前值；
    - **可选 Set-of-Mark 截图**：当 `annotate_screenshot == true` 时，在隔离 world 注入临时无交互覆盖层绘制 `ref_id` 角标 → `Page.captureScreenshot` → `finally` 立即清除覆盖层 → `ScreenshotArtifact::from_png` 校验 PNG 头/尺寸/预算并计算 BLAKE3。
 2. **高可靠动作执行与安全护栏**：
@@ -277,13 +278,13 @@ pub trait CdpTransport: Send + Sync {
 1. **可执行文件探测**：按顺序检查 `OCTOII_BROWSER_CHROME_BIN` 及平台常见路径（Chrome/Chromium/Brave/Edge）。
 2. **`ProfileLease`、`ProfileMode` 与进程组清理**：
    - 支持 `ProfileMode::Ephemeral`（默认，在 `0700` 临时根目录下创建独立 `user-data-dir`，退出即删）与 `ProfileMode::Named(name)`（持久化隔离 Profile，存于 `0700` 用户数据目录，供无人值守工作登录态长期复用，避免干扰日用 Chrome）；
-   - 两种模式均写入 `0600` `lease.json`（含 `pid` 与时间戳）防止双进程并发损坏同一 Profile，启动前清理已死亡 PID 残留的临时目录或陈旧锁；
+   - 两种模式均写入 `0600` `lease.json`（含 `pid` 与时间戳）防止双进程并发损坏同一 Profile，启动前清理已死亡 PID 残留的临时目录。Named Profile 以 `flock` 独占锁为准，陈旧 PID 记录不会阻止重新打开；
    - `shutdown` / `Drop` 先短超时发送 `Browser.close`，再向独立进程组发送 `kill(-pgid, SIGKILL)` 并回收进程；`Ephemeral` 模式额外删除临时目录。
 3. **懒启动、单进程池、`BrowserContext` 隔离、受控下载与弹窗纳管**：
    - `HostBackend` 按需懒启动单个隔离 Chromium 进程，空载超过空闲阈值自动回收进程（平时零常驻内存）；
    - `Ephemeral` 模式下，每次 `open` 调用 `Target.createBrowserContext({ disposeOnDetach: true })` 创建独立隐身上下文，确保不同任务之间 **Cookie / LocalStorage / IndexedDB / Cache 完全隔离**，同时新建标签耗时 `< 50ms`；`Named` 模式下复用该具名 Profile 的默认持久化上下文；
    - **受控文件下载**：通过 `Browser.setDownloadBehavior({ behavior: "allowAndName", downloadPath: <0700_isolated_dir>, eventsEnabled: true })` 接收下载并校验单文件大小硬上限，完成后产出 `DownloadArtifact`（含 BLAKE3 摘要），绝不自动打开或执行；
-   - **弹窗自动纳管**：监听由活跃目标派生的 `Target.targetCreated`（`target="_blank"` / `window.open`）；目标 URL 通过 `OriginPolicy` 时自动附着并注册句柄，经 `ActionResult.spawned_handle` 返回给 Agent；越界弹窗立即关闭。
+   - **弹窗自动纳管**：通过 `Target.setAutoAttach` 暂停新 target，启用 `Fetch` 门禁后再恢复执行。由活跃目标派生的弹窗（`target="_blank"` / `window.open`）在首个文档通过 `OriginPolicy` 后注册句柄，经 `ActionResult.spawned_handle` 返回给 Agent；越界弹窗立即关闭。
 4. **进程隔离参数**：
    - `env_clear()` 后仅注入最小安全变量（`PATH`, `HOME`, `TMPDIR`, `LANG`）；
    - `pre_exec` 中 `setsid()` + `dup2` 两条私有匿名管道至 fd 3/4；
@@ -379,8 +380,8 @@ Active (debugger attached)
 
 ### 6.2 `octoii-browser-cli`（统一二进制 `octoii-browser`）
 
-- `octoii-browser mcp [--backend host|user|auto] [--profile <name>] [--approve-eval-digest <digest>]... [--allow-origin <pattern>]... [--allow-loopback-port <port>]... [--allow-public-internet] [--allow-private-network] [--socket <path>]`
-- `octoii-browser native-host [--socket <path>] [--allow-origin <pattern>]... [--allow-loopback-port <port>]... [--allow-public-internet] [--allow-private-network]`（同时支持 Chrome 唤起时通过 `argv[1]` 以 `chrome-extension://` 开头自动路由进入 `native-host` 模式）
+- `octoii-browser mcp [--backend host|user|auto] [--profile <name>] [--approve-eval-digest <digest>]... [--allow-origin <pattern>]... [--allow-loopback-port <port>]... [--allow-public-internet] [--allow-private-network] [--allow-upload-dir <dir>]... [--socket <path>]`
+- `octoii-browser native-host [--socket <path>] [--allow-origin <pattern>]... [--allow-loopback-port <port>]... [--allow-public-internet] [--allow-private-network] [--allow-upload-dir <dir>]...`（同时支持 Chrome 唤起时通过 `argv[1]` 以 `chrome-extension://` 开头自动路由进入 `native-host` 模式。Chrome 唤起时可通过其启动环境的 `OCTOII_BROWSER_UPLOAD_DIRS` 指定按冒号分隔的上传目录。）
 - `octoii-browser setup [--browser chrome|arc|brave|edge|chromium|all] --extension-id <32-char-id> [--dry-run] [--binary <path>]`
 - `octoii-browser doctor [--socket <path>] [--json]`
 - 直连子命令（支持 `--json`）：`open`、`observe`、`act`、`handoff`、`close`、`list`。

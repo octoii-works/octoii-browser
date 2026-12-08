@@ -9,6 +9,7 @@ use octoii_browser_bridge::{
     BRIDGE_MAX_FRAME, BridgeClient, BridgeDaemon, BridgeEvent, BridgeFrame, BridgeMethod, EXTENSION_MAX_FRAME, PROTOCOL_VERSION,
     read_frame, write_frame,
 };
+use octoii_browser_cdp::UploadPolicy;
 use octoii_browser_core::{
     BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, CdpMethodPolicy, HandoffReason, HandoffRequest,
     HandoffResolution, HandoffState, MouseButton, ObserveRequest, OpenRequest, OriginPolicy, Viewport, WaitCondition, eval_digest,
@@ -22,6 +23,8 @@ use tokio::{
 
 const LENT: &str = "http://192.168.0.5:8080";
 const REMOTE: &str = "https://8.8.8.8";
+const LOOPBACK: &str = "http://127.0.0.1:5173";
+const INTRANET: &str = "http://10.0.0.5:8080";
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
 
 #[tokio::test]
@@ -29,8 +32,11 @@ async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
     let root = tempfile::Builder::new().prefix("ob-").tempdir_in("/tmp").unwrap();
     let socket = root.path().join("bridge.sock");
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let daemon = BridgeDaemon::bind(&socket, OriginPolicy::default()).unwrap();
-    assert!(BridgeDaemon::bind(&socket, OriginPolicy::default()).is_err());
+    let file = root.path().join("fixture.txt");
+    fs::write(&file, "upload integration fixture").unwrap();
+    let uploads = UploadPolicy::new(&[root.path().to_owned()]).unwrap();
+    let daemon = BridgeDaemon::bind(&socket, OriginPolicy::default(), uploads).unwrap();
+    assert!(BridgeDaemon::bind(&socket, OriginPolicy::default(), UploadPolicy::default()).is_err());
     assert_eq!(fs::metadata(&socket).unwrap().permissions().mode() & 0o777, 0o600);
     let grants = daemon.origin_grants();
     let (native, browser) = duplex(65_536);
@@ -50,6 +56,8 @@ async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
     .unwrap();
     assert_eq!(agent.list().await.unwrap(), Vec::new());
     reject_raw_cdp(&socket).await;
+    grants.grant(INTRANET, Duration::from_secs(3)).unwrap();
+    exercise_origin_approvals(&agent, &mut notifications).await;
     let request = OpenRequest {
         url: REMOTE.into(),
         location: BrowserLocation::UserBrowser,
@@ -75,7 +83,7 @@ async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
     ));
     events.send(FixtureEvent::Lend).await.unwrap();
     let lent = wait_for_lease(&agent, 9).await;
-    exercise_cdp(&agent, &lent, &events).await;
+    exercise_cdp(&agent, &lent, &events, &file).await;
     exercise_handoff(&agent, &events, &lent, &mut notifications).await;
     events.send(FixtureEvent::Lend).await.unwrap();
     let lent = wait_for_lease(&agent, 9).await;
@@ -91,6 +99,71 @@ async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
     extension.abort();
     daemon.await.unwrap().unwrap();
     assert!(!socket.exists());
+}
+
+#[tokio::test]
+async fn site_approval_cannot_override_an_explicit_admin_policy() {
+    let root = tempfile::Builder::new().prefix("ob-").tempdir_in("/tmp").unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.path().join("bridge.sock");
+    let mut policy = OriginPolicy::default();
+    policy.allowed_origins.push(REMOTE.parse().unwrap());
+    let daemon = BridgeDaemon::bind(&path, policy, UploadPolicy::default()).unwrap();
+    daemon.origin_grants().grant(INTRANET, Duration::from_secs(5)).unwrap();
+    let (native, browser) = duplex(8192);
+    let (input, output) = split(native);
+    let service = tokio::spawn(daemon.serve(input, output));
+    let (_event_send, events) = mpsc::channel(8);
+    let (notices, _notice_recv) = mpsc::channel(8);
+    let extension = tokio::spawn(mock_extension(browser, events, notices));
+    let agent = BridgeClient::new(path);
+    timeout(Duration::from_secs(2), async {
+        while agent.ready().await.is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for url in [LOOPBACK, INTRANET] {
+        let request = OpenRequest {
+            url: url.into(),
+            location: BrowserLocation::UserBrowser,
+            viewport: None,
+            label: None,
+            idle_ttl_secs: None,
+        };
+        assert!(matches!(agent.open(request).await, Err(BrowserError::PolicyDenied(_))), "{url}");
+    }
+    extension.abort();
+    service.await.unwrap().unwrap();
+}
+
+async fn exercise_origin_approvals(agent: &BridgeClient, notices: &mut mpsc::Receiver<i64>) {
+    let request = |url: &str| OpenRequest {
+        url: url.into(),
+        location: BrowserLocation::UserBrowser,
+        viewport: None,
+        label: None,
+        idle_ttl_secs: None,
+    };
+    for url in [LOOPBACK, INTRANET] {
+        let tab = agent.open(request(url)).await.unwrap();
+        let view = agent.observe(&tab, ObserveRequest::default()).await.unwrap();
+        assert_eq!(view.url, format!("{url}/"));
+        agent.close(&tab).await.unwrap();
+        assert_eq!(notices.recv().await, Some(41));
+    }
+    for url in [
+        "http://127.0.0.1:5174",
+        "http://169.254.169.254",
+        "http://[fe80::1]",
+        "http://[fd00:ec2::254]",
+    ] {
+        assert!(
+            matches!(agent.open(request(url)).await, Err(BrowserError::PolicyDenied(_))),
+            "{url}"
+        );
+    }
 }
 
 async fn reject_raw_cdp(path: &std::path::Path) {
@@ -131,7 +204,7 @@ async fn wait_for_lease(agent: &BridgeClient, id: i64) -> BrowserHandle {
     .unwrap()
 }
 
-async fn exercise_cdp(agent: &BridgeClient, lent: &BrowserHandle, events: &mpsc::Sender<FixtureEvent>) {
+async fn exercise_cdp(agent: &BridgeClient, lent: &BrowserHandle, events: &mpsc::Sender<FixtureEvent>, file: &std::path::Path) {
     events.send(FixtureEvent::Diagnostics).await.unwrap();
     sleep(Duration::from_millis(30)).await;
     let view = agent
@@ -165,7 +238,7 @@ async fn exercise_cdp(agent: &BridgeClient, lent: &BrowserHandle, events: &mpsc:
             .console
             .is_empty()
     );
-    let actions = element_actions(view.a11y[0].ref_id.clone());
+    let actions = element_actions(view.a11y[0].ref_id.clone(), file.display().to_string());
     for action in actions {
         agent.act(lent, action).await.unwrap();
     }
@@ -222,7 +295,7 @@ async fn exercise_cdp(agent: &BridgeClient, lent: &BrowserHandle, events: &mpsc:
     ));
 }
 
-fn element_actions(reference: String) -> [BrowserAction; 6] {
+fn element_actions(reference: String, upload: String) -> [BrowserAction; 6] {
     [
         BrowserAction::Click {
             ref_id: reference.clone(),
@@ -247,7 +320,7 @@ fn element_actions(reference: String) -> [BrowserAction; 6] {
         },
         BrowserAction::Upload {
             ref_id: reference,
-            paths: vec!["/tmp/fixture.txt".into()],
+            paths: vec![upload],
         },
     ]
 }
@@ -321,7 +394,7 @@ async fn mock_extension(browser: DuplexStream, mut events: mpsc::Receiver<Fixtur
     let hello = BridgeFrame::Event {
         event: BridgeEvent::ExtensionHello {
             version: PROTOCOL_VERSION,
-            allowed_origins: Vec::new(),
+            allowed_origins: vec![LOOPBACK.into()],
         },
     };
     write_frame(&mut writer, &hello, BRIDGE_MAX_FRAME).await.unwrap();
@@ -356,9 +429,10 @@ async fn fixture_request(tabs: &mut HashMap<i64, FixtureTab>, method: BridgeMeth
     let tab = params["tab_id"].as_i64().unwrap_or_default();
     match method {
         BridgeMethod::Open => {
-            assert_eq!(params["origin"], REMOTE);
-            tabs.insert(41, FixtureTab::new(REMOTE));
-            json!({"tab_id":41,"url":REMOTE,"group_id":3})
+            let origin = params["origin"].as_str().unwrap();
+            assert!([REMOTE, LOOPBACK, INTRANET].contains(&origin), "{origin}");
+            tabs.insert(41, FixtureTab::new(origin));
+            json!({"tab_id":41,"url":origin,"group_id":3})
         }
         BridgeMethod::CdpCall => {
             let state = tabs.get_mut(&tab).unwrap();
@@ -453,6 +527,15 @@ fn cdp_reply(tab: &mut FixtureTab, method: &str, params: &Value) -> Value {
         }]}),
         "DOM.resolveNode" => json!({"object":{"objectId":"node"}}),
         "DOM.getNodeForLocation" => json!({"backendNodeId":7}),
+        "Runtime.callFunctionOn" if params["executionContextId"].is_number() => {
+            let values: Vec<_> = params["arguments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|_| json!({"visible":true,"sensitive":false,"x":4,"y":4,"left":0,"top":0}))
+                .collect();
+            json!({"result":{"value":values}})
+        }
         "Runtime.callFunctionOn" => json!({"result":{"value":{"visible":true,"sensitive":false,"x":4,"y":4,"left":0,"top":0}}}),
         "Page.getNavigationHistory" => json!({"currentIndex":1,"entries":[
             {"id":1,"url":LENT},{"id":2,"url":tab.url},{"id":3,"url":LENT},

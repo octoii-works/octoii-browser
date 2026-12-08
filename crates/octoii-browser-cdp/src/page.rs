@@ -18,7 +18,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-use crate::{process::now_ms, string_field};
+use crate::{UploadPolicy, process::now_ms, string_field};
 use url::{Origin, Url};
 
 pub trait CdpTransport: Send + Sync {
@@ -54,6 +54,7 @@ pub struct CdpPage<T> {
     pub(crate) scope: PageScope,
     pub(crate) operation: AsyncMutex<()>,
     transport: T,
+    pub(crate) uploads: UploadPolicy,
     closed: AtomicBool,
     loaded: watch::Sender<String>,
     data: Mutex<PageData>,
@@ -72,10 +73,11 @@ struct PageData {
     downloads: VecDeque<DownloadArtifact>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ElementRef {
     pub(crate) backend_id: u64,
     pub(crate) context: u64,
+    pub(crate) frame_id: Arc<str>,
 }
 
 #[derive(Debug)]
@@ -89,11 +91,12 @@ pub(crate) struct Document {
 
 impl<T: CdpTransport> CdpPage<T> {
     #[must_use]
-    pub fn new(handle: BrowserHandle, transport: T, scope: PageScope) -> Self {
+    pub fn new(handle: BrowserHandle, transport: T, scope: PageScope, uploads: UploadPolicy) -> Self {
         Self {
             handle,
             scope,
             transport,
+            uploads,
             operation: AsyncMutex::new(()),
             closed: AtomicBool::new(false),
             loaded: watch::channel(String::new()).0,
@@ -288,7 +291,7 @@ impl<T: CdpTransport> CdpPage<T> {
         if data.epoch != document.epoch {
             return Err(BrowserError::StaleElementRef);
         }
-        data.refs.get(reference).copied().ok_or(BrowserError::StaleElementRef)
+        data.refs.get(reference).cloned().ok_or(BrowserError::StaleElementRef)
     }
 
     fn ensure_epoch(&self, epoch: u64) -> Result<(), BrowserError> {
