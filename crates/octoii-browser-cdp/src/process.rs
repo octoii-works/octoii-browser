@@ -130,7 +130,8 @@ impl ProfileLease {
             else {
                 continue;
             };
-            if !lease.metadata().is_ok_and(|meta| meta.is_file() && meta.len() <= 256) {
+            // A freshly created record stays empty until its owner gets the lock.
+            if !lease.metadata().is_ok_and(|meta| meta.is_file() && (1..=256).contains(&meta.len())) {
                 continue;
             }
             // SAFETY: The nonblocking lock applies to the open lease file.

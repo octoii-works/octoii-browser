@@ -243,7 +243,10 @@ impl<T: CdpTransport> CdpPage<T> {
                 }),
             )
             .await
-            .map_err(|_| BrowserError::StaleElementRef)?;
+            .map_err(|error| match error {
+                BrowserError::OriginOrRpMismatch => error,
+                _ => BrowserError::StaleElementRef,
+            })?;
         result["object"]["objectId"]
             .as_str()
             .map(str::to_owned)
@@ -317,6 +320,7 @@ fn require_human(value: &Value) -> Result<(), BrowserError> {
     match value.as_str() {
         Some("login") => Err(BrowserError::HandoffRequired(octoii_browser_core::HandoffReason::Login)),
         Some("two_factor") => Err(BrowserError::HandoffRequired(octoii_browser_core::HandoffReason::TwoFactor)),
+        Some("passkey") => Err(BrowserError::HandoffRequired(octoii_browser_core::HandoffReason::Passkey)),
         Some("payment") => Err(BrowserError::HandoffRequired(octoii_browser_core::HandoffReason::Payment)),
         Some("captcha") => Err(BrowserError::HandoffRequired(octoii_browser_core::HandoffReason::Captcha)),
         _ => Ok(()),

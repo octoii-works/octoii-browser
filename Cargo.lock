@@ -1111,6 +1111,7 @@ dependencies = [
  "httparse",
  "libc",
  "octoii-browser-core",
+ "png",
  "security-framework",
  "serde",
  "serde_json",

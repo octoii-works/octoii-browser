@@ -4,6 +4,7 @@ mod approvals;
 mod discovery;
 mod downloads;
 mod egress;
+mod forms;
 mod host;
 mod page;
 mod pipe;
@@ -18,6 +19,7 @@ use serde_json::Value;
 
 pub use approvals::ApprovalLedger;
 pub use discovery::{discover_chromium, discover_managed_chromium, managed_browser_directory};
+pub use forms::{INSPECT_FORMS, SELECT_TRUSTED, SUBMIT_TRUSTED};
 pub use host::quota::{TabQuota, TabSlot};
 pub use host::{HostBackend, HostOptions, webauthn};
 pub use page::{CdpPage, CdpTransport, PageScope};

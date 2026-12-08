@@ -169,6 +169,7 @@ impl ControlHandler for HostControl {
                     host.secret_fill(request).await?;
                     serde_json::Value::Null
                 }
+                ControlRequest::InspectForms { handle, handoff_id } => json!(host.inspect_forms(&handle, &handoff_id).await?),
                 ControlRequest::ScreencastStart {
                     handle,
                     handoff_id,

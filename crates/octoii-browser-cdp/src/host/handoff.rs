@@ -7,8 +7,8 @@ use std::{
 
 use octoii_browser_core::{
     AuditActionKind, AuditEvent, AuditOrigin, AuditOutcome, AuditSink, BrowserError, BrowserHandle, BrowserLocation, DiagnosticsBatch,
-    HandoffReason, HandoffRequest, HandoffResolution, HandoffState, HumanInputEvent, NoopAuditSink, ObserveView, PageView,
-    ScreencastConfig, ScreenshotArtifact, SecretFillOperation, SecretFillRequest, ViewportMetrics,
+    FormInspection, HandoffReason, HandoffRequest, HandoffResolution, HandoffState, HumanInputEvent, NoopAuditSink, ObserveView, PageView,
+    ScreencastConfig, ScreenshotArtifact, SecretFillRequest, ViewportMetrics,
 };
 use tokio::{
     sync::{broadcast, watch},
@@ -294,6 +294,28 @@ impl HostBackend {
         result
     }
 
+    /// Refresh trusted form references within the current handoff origin.
+    ///
+    /// # Errors
+    /// Rejects an inactive handoff, a different origin, or a document that changed during inspection.
+    pub async fn inspect_forms(&self, handle: &BrowserHandle, handoff_id: &str) -> Result<FormInspection, BrowserError> {
+        let (_, tab) = self.tab(handle).await?;
+        let _operation = tab.page.operation.lock().await;
+        let metadata = tab.with_waiting(handoff_id, |waiting| Ok(waiting.metadata()))?;
+        let result = async {
+            let document = tab.page.trusted_document(metadata.1.as_str()).await?;
+            let inspection = tab.page.inspect_document(&document).await?;
+            tab.with_waiting(handoff_id, |waiting| {
+                waiting.document.loader = document.loader;
+                Ok(inspection)
+            })
+        }
+        .await;
+        self.handoffs
+            .record(handle, Some(metadata), AuditActionKind::InspectForms, (&result).into(), None);
+        result
+    }
+
     /// Apply a single-use, host-approved secret fill to a waiting document.
     ///
     /// # Errors
@@ -308,17 +330,7 @@ impl HostBackend {
                 .approvals
                 .consume(&request.approval_id, request.expires_at_ms, now_ms())?;
             let source = format!("remote_approval:{}", request.approval_id);
-            approval_source = match &request.operation {
-                SecretFillOperation::InjectAndSubmit { fields, .. }
-                    if fields.iter().any(|field| {
-                        let secret = field.value.expose_secret();
-                        !secret.is_empty() && source.contains(secret)
-                    }) =>
-                {
-                    Some("remote_approval".into())
-                }
-                _ => Some(tab.page.redact_text(&source)),
-            };
+            approval_source = (!request.operation.contains_secret_in(&source)).then(|| tab.page.redact_text(&source));
             let document = binding.current(&tab).await?;
             tab.with_waiting(&request.handoff_id, |_| Ok(()))?;
             tab.page.fill_document(&document, request.operation).await

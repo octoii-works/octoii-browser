@@ -29,23 +29,27 @@ pub(crate) const OBSERVE_PAGE: &str = r"
 pub(crate) const HANDOFF_REASON: &str = r#"
     function(element) {
         if (!(element instanceof Element)) return null;
-        const scope = element.closest('form') ?? element;
+        const scope = element.form ?? element.closest('form') ?? element;
         if (scope.matches('[data-sitekey],iframe[src*="captcha"]') ||
             scope.querySelector('[data-sitekey],iframe[src*="captcha"]')) return 'captcha';
         const inputs = scope === element ? [scope] : Array.from(scope.elements ?? []);
-        for (const input of inputs) {
-            const autocomplete = (input.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/);
-            if (autocomplete.includes('one-time-code')) return 'two_factor';
-            if (autocomplete.some(word => word.startsWith('cc-'))) return 'payment';
-            if (input.type === 'password' || autocomplete.some(word =>
-                word === 'current-password' || word === 'new-password')) return 'login';
-        }
+        const autocomplete = inputs.flatMap(input => (input.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/));
+        if (autocomplete.includes('one-time-code')) return 'two_factor';
+        if (autocomplete.includes('webauthn')) return 'passkey';
+        if (autocomplete.some(word => word.startsWith('cc-'))) return 'payment';
+        if (inputs.some(input => input.type === 'password') ||
+            autocomplete.includes('current-password') || autocomplete.includes('new-password')) return 'login';
         return null;
     }
 "#;
 
-pub(crate) const ELEMENT_GEOMETRY: &str = r"
-    function() {
+pub(crate) const ELEMENT_GEOMETRY: &str = concat!(
+    "function() {\nconst autofilled = ",
+    include_str!("autofilled.js"),
+    ";\nconst sensitive = ",
+    include_str!("sensitive_field.js"),
+    ";\n",
+    r"
         const doc = this.ownerDocument;
         const view = doc?.defaultView;
         const element = this.nodeType === 1 ? this : this.parentElement;
@@ -70,19 +74,23 @@ pub(crate) const ELEMENT_GEOMETRY: &str = r"
         }
         const style = view.getComputedStyle(element);
         const shown = r.width > 0 && r.height > 0 && style.visibility === 'visible' && style.opacity !== '0';
-        const autocomplete = (element.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/);
-        const sensitive = element.type === 'password' || autocomplete.some(word =>
-            word === 'one-time-code' || word === 'current-password' || word === 'new-password' || word.startsWith('cc-'));
+        const privateValue = sensitive(element) || element.localName === 'option' && sensitive(element.closest('select'));
         const options = element instanceof HTMLSelectElement ? {
             labels: Array.from(element.options).slice(0,6).map(option=>option.label.slice(0,128)), count:element.options.length
         } : null;
-        return {visible: shown && within, rendered:shown, sensitive, options,
+        return {visible: shown && within, rendered:shown, sensitive:privateValue, options,
             x:Math.round(left + r.width / 2), y:Math.round(topEdge + r.height / 2), left, top:topEdge, width:r.width,height:r.height};
     }
-";
+"
+);
 
-pub(crate) const OVERLAY: &str = r"
-    function(marks) {
+pub(crate) const OVERLAY: &str = concat!(
+    "function(marks) {\nconst autofilled = ",
+    include_str!("autofilled.js"),
+    ";\nconst sensitive = ",
+    include_str!("sensitive_field.js"),
+    ";\n",
+    r"
         globalThis.octoiiScreenshotOverlay?.remove();
         const layer = document.createElement('div');
         layer.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none';
@@ -103,9 +111,7 @@ pub(crate) const OVERLAY: &str = r"
                     if (field.contentDocument) pending.push(field.contentDocument);
                     else unobservedFrame = true;
                 }
-                const autocomplete = (field.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/);
-                if (!unobservedFrame && field.type !== 'password' && !autocomplete.some(word =>
-                    word === 'one-time-code' || word === 'current-password' || word === 'new-password' || word.startsWith('cc-'))) continue;
+                if (!unobservedFrame && !sensitive(field)) continue;
                 const bounds = field.getBoundingClientRect();
                 let left = bounds.left, top = bounds.top;
                 for (let win = field.ownerDocument.defaultView; win && win !== window;) {
@@ -125,7 +131,8 @@ pub(crate) const OVERLAY: &str = r"
         globalThis.octoiiScreenshotOverlay = layer;
         setTimeout(() => layer.remove(), 3500);
     }
-";
+"
+);
 
 pub(crate) struct Snapshot {
     pub(crate) content: String,
@@ -148,6 +155,9 @@ impl<T: CdpTransport> CdpPage<T> {
             node.rendered = measured["rendered"] == true || node.in_viewport;
             if measured["sensitive"] != false {
                 node.value = None;
+            }
+            if measured["sensitive"] == true {
+                node.checked = false;
             }
             node.options = serde_json::from_value::<SelectOptions>(measured["options"].clone())
                 .ok()

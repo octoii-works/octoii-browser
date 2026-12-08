@@ -87,17 +87,7 @@ impl CdpTransport for NativeTabTransport {
             let session = self.session.upgrade().ok_or_else(unavailable)?;
             let remote = session.leases.lock().expect("tab leases").tab(self.tab_id)?.remote_id.clone();
             if let Some(handoff_id) = remote {
-                if !remote::is_allowed_remote(method, &params) {
-                    return Err(BrowserError::PolicyDenied(
-                        "CDP command is outside the human handoff allowlist".into(),
-                    ));
-                }
-                return session
-                    .native(
-                        BridgeMethod::HandoffRemoteCall,
-                        json!({"tab_id":self.tab_id,"handoff_id":handoff_id,"command":method,"params":params}),
-                    )
-                    .await;
+                return session.remote_call(self.tab_id, &handoff_id, method, params).await;
             }
             if !CdpMethodPolicy::is_allowed_method(method) {
                 return Err(BrowserError::PolicyDenied("CDP command is outside the tab allowlist".into()));
@@ -513,16 +503,29 @@ impl Session {
     }
 
     async fn resolve_handoff(&self, id: i64, handoff_id: &str, resolution: HandoffResolution, url: Option<&str>) {
-        let page = {
-            let table = self.leases.lock().expect("tab leases");
-            table
-                .tab(id)
-                .ok()
-                .filter(|lease| lease.waiting() && state_id(&lease.state()) == Some(handoff_id))
-                .map(|lease| lease.page.clone())
+        let Ok(page) = self.page(id) else { return };
+        let Ok((_, page, _operation)) = self.operation(page.handle()).await else {
+            return;
         };
-        let Some(page) = page else { return };
-        let _ = self.stop_remote(id, handoff_id).await;
+        {
+            let mut table = self.leases.lock().expect("tab leases");
+            let Ok(lease) = table.tab_mut(id) else { return };
+            if !lease.waiting() || state_id(&lease.state()) != Some(handoff_id) {
+                return;
+            }
+            // The extension has already detached the handoff debugger before publishing resolution.
+            lease.remote_id = None;
+        }
+        if self.human.drop_screen(id) {
+            self.human.record(
+                page.handle(),
+                AuditActionKind::HandoffScreencastStop,
+                Some(handoff_id),
+                None,
+                &Ok(()),
+                None,
+            );
+        }
         if matches!(resolution, HandoffResolution::Reclaim) {
             self.revoke(id);
             return;

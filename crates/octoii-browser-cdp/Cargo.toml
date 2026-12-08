@@ -29,6 +29,7 @@ url.workspace = true
 security-framework = "3.7"
 
 [dev-dependencies]
+png.workspace = true
 sha1 = "0.10"
 
 [lints]

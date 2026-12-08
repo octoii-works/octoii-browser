@@ -1,6 +1,7 @@
 import {
   HANDOFF_SCREENCAST_EVENTS, allowedEvents, allowedMethods, eventParams, handoffMethods, record,
 } from "./cdp-policy.js";
+import { CONFIRM_FOCUSED, INSPECT_FORMS, SELECT_FOCUSED, SELECT_TRUSTED, SUBMIT_TRUSTED } from "./handoff-scripts.js";
 import { NativeLink } from "./native.js";
 import { showOverlay, type OverlayCommand } from "./overlay.js";
 import {
@@ -20,16 +21,22 @@ interface Attachment {
 interface RemoteAttachment {
   handoff: Handoff;
   expiry?: ReturnType<typeof setTimeout>;
-  world?: { contextId: number; loader: string };
+  world?: HandoffWorld;
   screencasting?: true;
-  objects?: Set<string>;
+}
+
+interface HandoffWorld {
+  contextId: number;
+  loader: string;
+  objects: Set<string>;
+  inspection?: { objectId: string; nodes: Set<string> };
 }
 
 interface Lease {
   id: number;
   kind: "agent" | "lent";
   origin: string;
-  revoked?: boolean;
+  revoked?: BridgeFailure;
   published?: boolean;
   grouped?: boolean;
   attachment?: Attachment;
@@ -66,7 +73,7 @@ chrome.tabs.onUpdated.addListener((id, change, tab) => {
   if (change.status === "loading" && lease.overlay?.kind === "cite") lease.overlay = undefined;
   if (lease.attachment && (change.status === "loading" || change.url)) lease.attachment.revision++;
   if (outsideOrigin(lease, tab) || (change.url && !matchesOrigin(change.url, lease.origin))) {
-    void retire(lease, "tab_reclaimed").catch(() => {});
+    rejectOrigin(lease);
   } else if (change.url && lease.published && !lease.handoff) {
     publish({ kind: "tab_navigated", tab_id: id, url: change.url });
   }
@@ -94,7 +101,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, value) => {
     method === "Page.navigatedWithinDocument" && params.frameId === attachment.frameId ? params.url : undefined;
   if (url !== undefined) {
     if (!matchesOrigin(url, lease.origin)) {
-      void retire(lease, "tab_reclaimed").catch(() => {});
+      rejectOrigin(lease);
       return;
     }
     attachment.revision++;
@@ -132,7 +139,8 @@ function installed(id: number): Lease {
 }
 
 function current(lease: Lease): void {
-  if (leases.get(lease.id) !== lease || lease.revoked) throw new BridgeFailure({ code: "tab_not_leased" });
+  if (lease.revoked) throw lease.revoked;
+  if (leases.get(lease.id) !== lease) throw new BridgeFailure({ code: "tab_not_leased" });
 }
 
 function active(lease: Lease): Attachment {
@@ -288,14 +296,20 @@ function outsideOrigin(lease: Lease, tab: chrome.tabs.Tab): boolean {
     (tab.pendingUrl !== undefined && !matchesOrigin(tab.pendingUrl, lease.origin));
 }
 
+function rejectOrigin(lease: Lease): BridgeFailure {
+  const error = lease.handoff ? new BridgeFailure({ code: "origin_or_rp_mismatch" }) :
+    new BridgeFailure({ code: "policy_denied", detail: "The tab is outside its leased origin" });
+  if (!lease.handoff || lease.attachment) {
+    void retire(lease, "tab_reclaimed", lease.handoff ? error : undefined).catch(() => {});
+  }
+  return error;
+}
+
 async function checkedTab(lease: Lease): Promise<chrome.tabs.Tab & { url: string }> {
   current(lease);
   const tab = await chrome.tabs.get(lease.id);
   current(lease);
-  if (outsideOrigin(lease, tab)) {
-    if (!lease.handoff || lease.attachment) void retire(lease, "tab_reclaimed").catch(() => {});
-    throw new BridgeFailure({ code: "policy_denied", detail: "The tab is outside its leased origin" });
-  }
+  if (outsideOrigin(lease, tab)) throw rejectOrigin(lease);
   return tab as chrome.tabs.Tab & { url: string };
 }
 
@@ -344,16 +358,13 @@ function detach(lease: Lease): Promise<void> {
 
 async function frameSnapshot(lease: Lease, attachment: Attachment) {
   sameAttachment(lease, attachment);
-  const result = record(await chrome.debugger.sendCommand({ tabId: lease.id }, "Page.getFrameTree"));
-  sameAttachment(lease, attachment);
+  const result = record(await chrome.debugger.sendCommand({ tabId: lease.id }, "Page.getFrameTree")
+    .finally(() => sameAttachment(lease, attachment)));
   const frame = record(record(result.frameTree).frame);
   if (typeof frame.id !== "string" || typeof frame.loaderId !== "string" || typeof frame.url !== "string") {
     throw new BridgeFailure({ code: "protocol" });
   }
-  if (!matchesOrigin(frame.url, lease.origin)) {
-    void retire(lease, "tab_reclaimed").catch(() => {});
-    throw new BridgeFailure({ code: "policy_denied", detail: "The debugger document is outside its leased origin" });
-  }
+  if (!matchesOrigin(frame.url, lease.origin)) throw rejectOrigin(lease);
   const url = httpUrl(frame.url + (typeof frame.urlFragment === "string" ? frame.urlFragment : "")).href;
   return { id: frame.id, loader: frame.loaderId, url, result };
 }
@@ -493,6 +504,47 @@ async function remoteDocument(lease: Lease, attachment: Attachment, remote: Remo
   return document;
 }
 
+const formObjects = "octoii-forms";
+const maxFormNodes = 16 * (64 + 1);
+
+function handoffWorld(remote: RemoteAttachment, loader: string): HandoffWorld {
+  if (!remote.world || remote.world.loader !== loader) throw new BridgeFailure({ code: "stale_element_ref" });
+  return remote.world;
+}
+
+function formProperties(response: unknown, nodes: Set<string>): object[] {
+  const { result, exceptionDetails } = record(response);
+  if (exceptionDetails || !Array.isArray(result) || result.length > maxFormNodes + 1) {
+    throw new BridgeFailure({ code: "protocol" });
+  }
+  const properties: object[] = [];
+  for (const descriptor of result) {
+    const { name, value } = record(descriptor);
+    const projected = record(value);
+    if (name === "metadata" && typeof projected.value === "string") {
+      properties.push({ name, value: { value: projected.value } });
+    } else if (typeof name === "string" && /^n(0|[1-9][0-9]{0,3})$/.test(name) &&
+        Number(name.slice(1)) < maxFormNodes && projected.subtype === "node" && typeof projected.objectId === "string") {
+      nodes.add(projected.objectId);
+      properties.push({ name, value: { objectId: projected.objectId } });
+    }
+  }
+  return properties;
+}
+
+function trustedArguments(script: unknown, args: unknown, url: string): object[] {
+  if (Array.isArray(args)) {
+    if ((script === CONFIRM_FOCUSED || script === SELECT_FOCUSED) && args.length === 0) return [];
+    if (args.length === 2 && record(args[0]).value === url) {
+      const { value } = record(args[1]);
+      if (script === SELECT_TRUSTED && Array.isArray(value) && value.length > 0 && value.length <= 64 &&
+          value.every((entry) => typeof entry === "string")) return [{ value: url }, { value }];
+      if (script === SUBMIT_TRUSTED && (value === "autofilled" || value === "injected")) return [{ value: url }, { value }];
+    }
+  }
+  throw new BridgeFailure({ code: "policy_denied" });
+}
+
 function screencastParams(params: Record<string, unknown>) {
   const { format = "jpeg", quality = 75, maxWidth = 1920, maxHeight = 1920, everyNthFrame = 1 } = params;
   const inRange = (value: unknown, min: number, max: number) =>
@@ -529,10 +581,19 @@ async function callRemote(lease: Lease, { handoff_id, command, params }: RemoteH
   }
 
   const before = await remoteDocument(lease, attachment, remote);
-  checkRemote(lease, remote);
+  const send = (args: Record<string, unknown>) => chrome.debugger.sendCommand(target, command, args).catch(async (error) => {
+    await remoteDocument(lease, attachment, remote);
+    throw error;
+  });
+  const verifyDocument = async () => {
+    const after = await remoteDocument(lease, attachment, remote);
+    if (after.id !== before.id || after.loader !== before.loader || after.url !== before.url) {
+      throw new BridgeFailure({ code: "stale_element_ref" });
+    }
+  };
   switch (command) {
     case "Page.getFrameTree":
-      return before.result;
+      return { frameTree: { frame: { id: before.id, loaderId: before.loader, url: before.url } } };
     case "Page.startScreencast": {
       if (remote.screencasting) throw new BridgeFailure({ code: "policy_denied" });
       const config = screencastParams(params);
@@ -549,67 +610,125 @@ async function callRemote(lease: Lease, { handoff_id, command, params }: RemoteH
     }
     case "Page.createIsolatedWorld": {
       if (params.frameId !== before.id) throw new BridgeFailure({ code: "policy_denied" });
-      const { executionContextId } = record(await chrome.debugger.sendCommand(target, command, {
+      const { executionContextId } = record(await send({
         frameId: before.id, worldName: "Octoii Browser Handoff",
       }));
-      const after = await remoteDocument(lease, attachment, remote);
-      checkRemote(lease, remote);
-      if (after.loader !== before.loader || typeof executionContextId !== "number" ||
+      await verifyDocument();
+      if (typeof executionContextId !== "number" ||
           !Number.isSafeInteger(executionContextId)) throw new BridgeFailure({ code: "stale_element_ref" });
-      remote.world = { contextId: executionContextId, loader: before.loader };
+      remote.world = { contextId: executionContextId, loader: before.loader, objects: new Set() };
       return { executionContextId };
     }
     case "Runtime.evaluate": {
-      const world = remote.world;
-      if (params.expression !== "location.href" || !world || world.loader !== before.loader ||
-          params.contextId !== world.contextId) throw new BridgeFailure({ code: "policy_denied" });
-      const { result } = record(await chrome.debugger.sendCommand(target, command, {
+      if (params.expression !== "location.href") throw new BridgeFailure({ code: "policy_denied" });
+      const world = handoffWorld(remote, before.loader);
+      if (params.contextId !== world.contextId) {
+        throw new BridgeFailure({ code: "policy_denied" });
+      }
+      const { result } = record(await send({
         expression: "location.href", contextId: world.contextId, returnByValue: true, timeout: 3000,
       }));
-      const after = await remoteDocument(lease, attachment, remote);
-      checkRemote(lease, remote);
+      await verifyDocument();
       const { value } = record(result);
-      if (after.loader !== before.loader || value !== after.url) throw new BridgeFailure({ code: "stale_element_ref" });
+      if (value !== before.url) throw new BridgeFailure({ code: "stale_element_ref" });
       return { result: { type: "string", value } };
     }
     case "DOM.resolveNode": {
-      const world = remote.world;
-      if (!world || world.loader !== before.loader || params.executionContextId !== world.contextId ||
+      const world = handoffWorld(remote, before.loader);
+      if (params.executionContextId !== world.contextId ||
           !Number.isSafeInteger(params.backendNodeId)) throw new BridgeFailure({ code: "policy_denied" });
-      const { object } = record(await chrome.debugger.sendCommand(target, command, {
+      const { object } = record(await send({
         backendNodeId: params.backendNodeId, executionContextId: world.contextId, objectGroup: "octoii-action",
       }));
-      const after = await remoteDocument(lease, attachment, remote);
+      await verifyDocument();
       const { objectId } = record(object);
-      if (after.loader !== before.loader || typeof objectId !== "string") throw new BridgeFailure({ code: "stale_element_ref" });
-      remote.objects ??= new Set();
-      remote.objects.add(objectId);
+      if (typeof objectId !== "string") throw new BridgeFailure({ code: "stale_element_ref" });
+      world.objects.add(objectId);
       return { object: { objectId } };
     }
     case "Runtime.callFunctionOn": {
+      const world = handoffWorld(remote, before.loader);
       const { objectId, functionDeclaration } = params;
-      const focus = "function(){return this.isConnected && this.getRootNode().activeElement === this}";
-      const select = "function(){if(typeof this.select==='function'){this.select()}else if(this.isContentEditable){getSelection().selectAllChildren(this)}else{throw new Error()}}";
-      if (typeof objectId !== "string" || !remote.objects?.has(objectId) ||
-          (functionDeclaration !== focus && functionDeclaration !== select) ||
-          !Array.isArray(params.arguments) || params.arguments.length !== 0) throw new BridgeFailure({ code: "policy_denied" });
-      const response = record(await chrome.debugger.sendCommand(target, command, {
-        objectId, functionDeclaration, arguments: [], returnByValue: true,
-      }));
-      const after = await remoteDocument(lease, attachment, remote);
-      if (after.loader !== before.loader) throw new BridgeFailure({ code: "stale_element_ref" });
-      if (response.exceptionDetails) throw new BridgeFailure({ code: "protocol" });
-      return { result: { value: functionDeclaration === focus ? record(response.result).value === true : null } };
-    }
-    case "Runtime.releaseObject": {
-      if (typeof params.objectId !== "string" || !remote.objects?.delete(params.objectId)) {
+      if (functionDeclaration === INSPECT_FORMS) {
+        if (objectId !== undefined || params.executionContextId !== world.contextId || params.objectGroup !== formObjects ||
+            params.returnByValue !== false || world.inspection || !Array.isArray(params.arguments) ||
+            params.arguments.length !== 1 || record(params.arguments[0]).value !== before.url) {
+          throw new BridgeFailure({ code: "policy_denied" });
+        }
+        const response = record(await send({
+          executionContextId: world.contextId, functionDeclaration, arguments: [{ value: before.url }],
+          returnByValue: false, objectGroup: formObjects,
+        }));
+        await verifyDocument();
+        if (response.exceptionDetails) throw new BridgeFailure({ code: "protocol" });
+        const { objectId: resultId } = record(response.result);
+        if (typeof resultId !== "string") throw new BridgeFailure({ code: "stale_element_ref" });
+        world.inspection = { objectId: resultId, nodes: new Set() };
+        return { result: { objectId: resultId } };
+      }
+      if (typeof objectId !== "string" || !world.objects.has(objectId) || params.executionContextId !== undefined) {
         throw new BridgeFailure({ code: "policy_denied" });
       }
-      await chrome.debugger.sendCommand(target, command, { objectId: params.objectId });
+      const args = trustedArguments(functionDeclaration, params.arguments, before.url);
+      const response = record(await send({ objectId, functionDeclaration, arguments: args, returnByValue: true }));
+      if (functionDeclaration === SUBMIT_TRUSTED) {
+        // Submitting can navigate to the next step. Check the origin and the attachment.
+        await checkedTab(lease);
+        await frameSnapshot(lease, attachment);
+        checkRemote(lease, remote);
+      } else {
+        await verifyDocument();
+      }
+      if (response.exceptionDetails) throw new BridgeFailure({ code: "protocol" });
+      return { result: { value: functionDeclaration === SELECT_FOCUSED ? null : record(response.result).value === true } };
+    }
+    case "Runtime.getProperties": {
+      const world = handoffWorld(remote, before.loader);
+      const inspection = world.inspection;
+      if (!inspection || params.objectId !== inspection.objectId || params.ownProperties !== true) {
+        throw new BridgeFailure({ code: "policy_denied" });
+      }
+      const response = await send({ objectId: inspection.objectId, ownProperties: true });
+      await verifyDocument();
+      return { result: formProperties(response, inspection.nodes) };
+    }
+    case "DOM.describeNode": {
+      const world = handoffWorld(remote, before.loader);
+      const { objectId, depth } = params;
+      if (typeof objectId !== "string" || depth !== 0 || !world.inspection?.nodes.has(objectId)) {
+        throw new BridgeFailure({ code: "policy_denied" });
+      }
+      const { node } = record(await send({ objectId, depth: 0 }));
+      await verifyDocument();
+      const { backendNodeId } = record(node);
+      if (!Number.isSafeInteger(backendNodeId)) throw new BridgeFailure({ code: "stale_element_ref" });
+      return { node: { backendNodeId } };
+    }
+    case "Runtime.releaseObjectGroup": {
+      const world = handoffWorld(remote, before.loader);
+      if (params.objectGroup !== formObjects) throw new BridgeFailure({ code: "policy_denied" });
+      world.inspection = undefined;
+      await send({ objectGroup: formObjects });
+      return null;
+    }
+    case "Runtime.releaseObject": {
+      const world = handoffWorld(remote, before.loader);
+      if (typeof params.objectId !== "string" || !world.objects.delete(params.objectId)) {
+        throw new BridgeFailure({ code: "policy_denied" });
+      }
+      await send({ objectId: params.objectId });
+      return null;
+    }
+    case "DOM.focus": {
+      handoffWorld(remote, before.loader);
+      if (!Number.isSafeInteger(params.backendNodeId)) throw new BridgeFailure({ code: "policy_denied" });
+      await send({ backendNodeId: params.backendNodeId });
+      await verifyDocument();
       return null;
     }
     default:
-      await chrome.debugger.sendCommand(target, command, params);
+      handoffWorld(remote, before.loader);
+      await send(params);
       await checkedTab(lease);
       await frameSnapshot(lease, attachment);
       checkRemote(lease, remote);
@@ -792,9 +911,9 @@ async function tabClosed(id: number): Promise<void> {
   if (lease) await retire(lease, "tab_closed").catch(() => {});
 }
 
-async function retire(lease: Lease, kind: "tab_reclaimed" | "tab_closed"): Promise<void> {
+async function retire(lease: Lease, kind: "tab_reclaimed" | "tab_closed", error?: BridgeFailure): Promise<void> {
   if (lease.revoked) return;
-  const released = release(lease);
+  const released = release(lease, error);
   try {
     if (lease.published) publish({ kind, tab_id: lease.id });
   } finally {
@@ -810,10 +929,10 @@ async function close(lease: Lease): Promise<void> {
   }
 }
 
-function release(lease: Lease): Promise<void> {
+function release(lease: Lease, error = new BridgeFailure({ code: "tab_not_leased" })): Promise<void> {
   if (lease.releasing) return lease.releasing;
   if (leases.get(lease.id) !== lease) return Promise.resolve();
-  lease.revoked = true;
+  lease.revoked = error;
   lease.releasing = detach(lease).finally(async () => {
     await clearOverlay(lease);
     if (lease.grouped) await chrome.tabs.ungroup(lease.id).catch(() => {});

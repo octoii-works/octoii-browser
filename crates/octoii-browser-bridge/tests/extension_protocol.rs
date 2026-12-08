@@ -176,6 +176,7 @@ fn extension_cdp_methods_and_events_match_rust_exactly() {
         ("METHODS", CdpMethodPolicy::METHODS),
         ("DENIED_METHODS", CdpMethodPolicy::DENIED_METHODS),
         ("EVENTS", CdpMethodPolicy::EVENTS),
+        ("HANDOFF_METHODS", CdpMethodPolicy::HANDOFF_METHODS),
         ("HANDOFF_SCREENCAST_METHODS", CdpMethodPolicy::HANDOFF_SCREENCAST_METHODS),
         ("HANDOFF_SCREENCAST_EVENTS", CdpMethodPolicy::HANDOFF_SCREENCAST_EVENTS),
     ] {
@@ -188,5 +189,23 @@ fn extension_cdp_methods_and_events_match_rust_exactly() {
             rust.iter().copied().collect::<BTreeSet<_>>(),
             "{constant}",
         );
+    }
+}
+
+#[test]
+fn extension_handoff_scripts_match_rust_exactly() {
+    use octoii_browser_cdp::{CONFIRM_FOCUSED, INSPECT_FORMS, SELECT_FOCUSED, SELECT_TRUSTED, SUBMIT_TRUSTED};
+
+    let source = extension_file("src/handoff-scripts.ts");
+    for (name, script) in [
+        ("CONFIRM_FOCUSED", CONFIRM_FOCUSED),
+        ("SELECT_FOCUSED", SELECT_FOCUSED),
+        ("INSPECT_FORMS", INSPECT_FORMS),
+        ("SELECT_TRUSTED", SELECT_TRUSTED),
+        ("SUBMIT_TRUSTED", SUBMIT_TRUSTED),
+    ] {
+        let marker = format!("export const {name} = String.raw`");
+        let literal = source.split_once(&marker).unwrap().1.split_once("`;").unwrap().0;
+        assert_eq!(literal, script, "{name}");
     }
 }

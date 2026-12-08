@@ -68,23 +68,25 @@ export const EVENTS = [
 
 export const HANDOFF_SCREENCAST_METHODS = ["Page.startScreencast", "Page.stopScreencast", "Page.screencastFrameAck"] as const;
 export const HANDOFF_SCREENCAST_EVENTS = ["Page.screencastFrame"] as const;
+export const HANDOFF_METHODS = [
+  "Page.getFrameTree",
+  "Page.createIsolatedWorld",
+  "DOM.focus",
+  "DOM.resolveNode",
+  "DOM.describeNode",
+  "Runtime.evaluate",
+  "Runtime.callFunctionOn",
+  "Runtime.getProperties",
+  "Runtime.releaseObject",
+  "Runtime.releaseObjectGroup",
+  "Input.insertText",
+  "Input.dispatchKeyEvent",
+  "Input.dispatchMouseEvent"
+] as const;
 
 export const allowedMethods: ReadonlySet<string> = new Set(METHODS);
 export const allowedEvents: ReadonlySet<string> = new Set(EVENTS);
-
-export const handoffMethods: ReadonlySet<string> = new Set([
-  ...HANDOFF_SCREENCAST_METHODS,
-  "Page.getFrameTree",
-  "Page.createIsolatedWorld",
-  "Runtime.evaluate",
-  "DOM.focus",
-  "DOM.resolveNode",
-  "Runtime.callFunctionOn",
-  "Runtime.releaseObject",
-  "Input.insertText",
-  "Input.dispatchKeyEvent",
-  "Input.dispatchMouseEvent",
-]);
+export const handoffMethods: ReadonlySet<string> = new Set([...HANDOFF_SCREENCAST_METHODS, ...HANDOFF_METHODS]);
 
 export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ?

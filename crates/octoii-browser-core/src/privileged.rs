@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, fmt};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use zeroize::Zeroizing;
 
-use crate::{BrowserError, BrowserHandle, KeyModifier, MouseButton};
+use crate::{BrowserError, BrowserHandle, KeyModifier, MouseButton, SelectOptions};
 
 /// Owned text for the trusted control plane. Its buffer is zeroized on drop.
 pub struct SecretText(Zeroizing<String>);
@@ -35,12 +35,69 @@ impl<'de> Deserialize<'de> for SecretText {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormKind {
+    Login,
+    TwoFactor,
+    Passkey,
+    Identity,
+    Payment,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormControlKind {
+    Text,
+    Select,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SecretField {
+pub struct FormFieldSlot {
     pub ref_id: String,
-    pub value: SecretText,
-    pub clear_first: bool,
+    pub control: FormControlKind,
+    pub input_type: String,
+    pub autocomplete: Vec<String>,
+    pub name_hint: String,
+    pub label: String,
+    pub autofilled: bool,
+    pub has_value: bool,
+    pub sensitive: bool,
+    pub options: Option<SelectOptions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormSlot {
+    pub kind: FormKind,
+    pub action_origin: Option<String>,
+    pub fields: Vec<FormFieldSlot>,
+    pub submit_ref_id: Option<String>,
+    pub webauthn_trigger_ref_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormInspection {
+    pub origin: String,
+    pub forms: Vec<FormSlot>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SecretField {
+    Text {
+        ref_id: String,
+        value: SecretText,
+        #[serde(default)]
+        clear_first: bool,
+    },
+    Select {
+        ref_id: String,
+        values: Vec<SecretText>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +110,24 @@ pub enum SecretFillOperation {
     SubmitAutofilled {
         submit_ref_id: String,
     },
+}
+
+impl SecretFillOperation {
+    /// Check whether metadata contains any nonempty plaintext from this operation.
+    #[must_use]
+    pub fn contains_secret_in(&self, text: &str) -> bool {
+        let contains = |value: &SecretText| {
+            let secret = value.expose_secret();
+            !secret.is_empty() && text.contains(secret)
+        };
+        match self {
+            Self::InjectAndSubmit { fields, .. } => fields.iter().any(|field| match field {
+                SecretField::Text { value, .. } => contains(value),
+                SecretField::Select { values, .. } => values.iter().any(contains),
+            }),
+            Self::SubmitAutofilled { .. } => false,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,14 +273,19 @@ mod tests {
         );
 
         let operation = serde_json::from_str::<SecretFillOperation>(
-            r#"{"kind":"inject_and_submit","fields":[{"ref_id":"e1-1","value":"canary-secret","clear_first":true}]}"#,
+            r#"{"kind":"inject_and_submit","fields":[{"kind":"text","ref_id":"e1-1","value":"canary-secret"},{"kind":"select","ref_id":"e1-2","values":["","canary-option"]}]}"#,
         )
         .unwrap();
         assert!(!format!("{operation:?}").contains("canary-secret"));
+        assert!(!format!("{operation:?}").contains("canary-option"));
+        assert!(operation.contains_secret_in("before canary-secret after"));
+        assert!(operation.contains_secret_in("before canary-option after"));
+        assert!(!operation.contains_secret_in("unrelated"));
         let SecretFillOperation::InjectAndSubmit { fields, submit_ref_id } = operation else {
             panic!("expected credential injection");
         };
-        assert_eq!(fields[0].value.expose_secret(), "canary-secret");
+        assert!(matches!(&fields[0], SecretField::Text { value, clear_first: false, .. } if value.expose_secret() == "canary-secret"));
+        assert!(matches!(&fields[1], SecretField::Select { values, .. } if values[1].expose_secret() == "canary-option"));
         assert!(submit_ref_id.is_none());
 
         let event = serde_json::from_str::<HumanInputEvent>(r#"{"kind":"insert_text","data":"canary-secret"}"#).unwrap();

@@ -29,6 +29,7 @@ pub(crate) enum TabLeaseKind {
 pub(crate) struct TabLease {
     pub(crate) page: Arc<CdpPage<NativeTabTransport>>,
     pub(crate) remote_id: Option<String>,
+    pub(crate) handoff_loader: Option<String>,
     pub(crate) ready: bool,
     pub(crate) children: VecDeque<BrowserHandle>,
     pub(crate) kind: TabLeaseKind,
@@ -67,6 +68,17 @@ impl TabLease {
 
     pub(crate) fn state(&self) -> HandoffState {
         self.state.borrow().clone()
+    }
+
+    pub(crate) fn waiting_origin(&self, handoff_id: &str) -> Result<String, BrowserError> {
+        match self.state() {
+            HandoffState::WaitingForHuman {
+                handoff_id: current,
+                origin,
+                ..
+            } if current == handoff_id && self.deadline.is_some_and(|deadline| deadline > Instant::now()) => Ok(origin),
+            _ => Err(BrowserError::HandoffNotActive),
+        }
     }
 
     pub(crate) fn check_origin(&self, origin: &Origin) -> Result<(), BrowserError> {
@@ -143,6 +155,7 @@ impl TabLeaseTable {
             TabLease {
                 page: page.clone(),
                 remote_id: None,
+                handoff_loader: None,
                 ready: false,
                 children: VecDeque::new(),
                 kind,
@@ -235,6 +248,7 @@ impl TabLeaseTable {
             started_at_ms: now_ms(),
         };
         lease.deadline = Some(Instant::now() + timeout);
+        lease.handoff_loader = None;
         lease.state.send_replace(state.clone());
         Ok(state)
     }
@@ -269,6 +283,7 @@ impl TabLeaseTable {
             HandoffResolution::Continue => {
                 if let Some(lease) = self.by_tab.get_mut(&tab_id) {
                     lease.deadline = None;
+                    lease.handoff_loader = None;
                     lease.touch();
                     lease.state.send_replace(HandoffState::Resumed {
                         handoff_id: id.into(),

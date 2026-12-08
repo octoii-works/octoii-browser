@@ -1,13 +1,15 @@
 use std::sync::atomic::Ordering;
 
 use octoii_browser_core::{
-    BrowserError, HumanInputEvent, KeyModifier, MouseButton, ScreencastConfig, ScreencastFormat, SecretFillOperation,
+    BrowserError, HumanInputEvent, KeyModifier, MouseButton, ScreencastConfig, ScreencastFormat, SecretField, SecretFillOperation,
+    SecretText,
 };
 use serde_json::{Value, json};
 
+use crate::forms::{SELECT_TRUSTED, SUBMIT_TRUSTED};
 use crate::page::{CdpPage, CdpTransport, Document, ElementRef};
 
-pub const CONFIRM_FOCUSED: &str = "function(){return this.isConnected && this.getRootNode().activeElement === this}";
+pub const CONFIRM_FOCUSED: &str = "function(){return this.ownerDocument===document && this.isConnected && this.getRootNode().activeElement===this && !this.matches(':disabled') && !this.readOnly && (this.isContentEditable || this instanceof HTMLTextAreaElement || this instanceof HTMLInputElement && ['text','email','password','tel','search','url','number'].includes(this.type))}";
 pub const SELECT_FOCUSED: &str = "function(){if(typeof this.select==='function'){this.select()}else if(this.isContentEditable){getSelection().selectAllChildren(this)}else{throw new Error()}}";
 
 impl<T: CdpTransport> CdpPage<T> {
@@ -15,38 +17,68 @@ impl<T: CdpTransport> CdpPage<T> {
     ///
     /// # Errors
     /// Returns an error for ineligible documents, stale references, or failed input.
-    pub async fn trusted_fill(&self, origin: &str, operation: SecretFillOperation) -> Result<(), BrowserError> {
+    pub async fn trusted_fill(
+        &self,
+        origin: &str,
+        expected_loader: Option<&str>,
+        operation: SecretFillOperation,
+    ) -> Result<(), BrowserError> {
         let _operation = self.operation.lock().await;
         let document = self.trusted_document(origin).await?;
+        if expected_loader.is_some_and(|loader| loader != document.loader) {
+            return Err(BrowserError::StaleElementRef);
+        }
         self.fill_document(&document, operation).await
     }
 
     pub(crate) async fn fill_document(&self, document: &Document, operation: SecretFillOperation) -> Result<(), BrowserError> {
         match operation {
             SecretFillOperation::InjectAndSubmit { fields, submit_ref_id } => {
+                if fields.is_empty() {
+                    return Err(BrowserError::PolicyDenied("trusted fill requires at least one field".into()));
+                }
                 let mut targets = Vec::with_capacity(fields.len());
                 for field in &fields {
-                    targets.push(self.trusted_node(document, &field.ref_id)?);
-                    self.remember_secret(field.value.expose_secret(), &document.loader)?;
+                    match field {
+                        SecretField::Text { ref_id, value, .. } => {
+                            targets.push(self.trusted_node(document, ref_id)?);
+                            self.remember_secret(value.expose_secret(), &document.loader)?;
+                        }
+                        SecretField::Select { ref_id, values } => {
+                            if !(1..=64).contains(&values.len()) {
+                                return Err(BrowserError::PolicyDenied("trusted select requires 1 to 64 values".into()));
+                            }
+                            targets.push(self.trusted_node(document, ref_id)?);
+                            for value in values {
+                                self.remember_secret(value.expose_secret(), &document.loader)?;
+                            }
+                        }
+                    }
                 }
                 let submit = submit_ref_id.map(|id| self.trusted_node(document, &id)).transpose()?;
                 for (field, target) in fields.into_iter().zip(targets) {
-                    self.focus(&target).await?;
-                    self.confirm_focus(&target).await?;
-                    if field.clear_first {
-                        self.clear_focused(&target).await?;
-                        self.confirm_focus(&target).await?;
+                    match field {
+                        SecretField::Text { value, clear_first, .. } => {
+                            self.focus(&target).await?;
+                            self.confirm_focus(&target).await?;
+                            if clear_first {
+                                self.clear_focused(&target).await?;
+                                self.confirm_focus(&target).await?;
+                            }
+                            self.verify_document(document).await?;
+                            self.insert_secret(value.expose_secret()).await?;
+                        }
+                        SecretField::Select { values, .. } => self.select_secret(document, &target, &values).await?,
                     }
-                    self.insert_secret(field.value.expose_secret()).await?;
                 }
                 if let Some(submit) = submit {
-                    self.submit(&submit).await?;
+                    self.submit(document, &submit, "injected").await?;
                 }
             }
             SecretFillOperation::SubmitAutofilled { submit_ref_id } => {
                 let target = self.trusted_node(document, &submit_ref_id)?;
                 self.mark_private(&document.loader)?;
-                self.submit(&target).await?;
+                self.submit(document, &target, "autofilled").await?;
             }
         }
         Ok(())
@@ -74,17 +106,43 @@ impl<T: CdpTransport> CdpPage<T> {
         Ok(())
     }
 
-    async fn submit(&self, node: &ElementRef) -> Result<(), BrowserError> {
-        self.focus(node).await?;
-        self.confirm_focus(node).await?;
-        self.key("Enter", 0).await
+    async fn select_secret(&self, document: &Document, node: &ElementRef, values: &[SecretText]) -> Result<(), BrowserError> {
+        let values = Value::Array(values.iter().map(|value| json!(value.expose_secret())).collect());
+        let selected = self
+            .element_function(node, SELECT_TRUSTED, vec![json!(document.url), values])
+            .await
+            .map_err(|error| match error {
+                BrowserError::PolicyDenied(_) | BrowserError::BackendUnavailable(_) | BrowserError::Protocol(_) | BrowserError::Io(_) => {
+                    BrowserError::Protocol("Chromium could not select trusted options".into())
+                }
+                error => error,
+            })?;
+        if selected != true {
+            return Err(BrowserError::PolicyDenied("target does not accept the trusted selection".into()));
+        }
+        Ok(())
+    }
+
+    async fn submit(&self, document: &Document, node: &ElementRef, mode: &str) -> Result<(), BrowserError> {
+        let submitted = self
+            .element_function(node, SUBMIT_TRUSTED, vec![json!(document.url), json!(mode)])
+            .await?;
+        if submitted != true {
+            return Err(BrowserError::PolicyDenied(
+                "target is not an eligible trusted submit control".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn insert_secret(&self, text: &str) -> Result<(), BrowserError> {
         self.call("Input.insertText", json!({"text": text}))
             .await
             .map(|_| ())
-            .map_err(|_| BrowserError::Protocol("Chromium could not insert trusted input".into()))
+            .map_err(|error| match error {
+                BrowserError::OriginOrRpMismatch => error,
+                _ => BrowserError::Protocol("Chromium could not insert trusted input".into()),
+            })
     }
 
     /// Inject input from an active remote human session.

@@ -67,6 +67,7 @@ struct PageData {
     epoch: u64,
     refs: HashMap<String, ElementRef>,
     refs_loader: Option<String>,
+    form_generation: u64,
     redactions: Option<Redactions>,
     private_loaders: HashSet<String>,
     network: VecDeque<NetworkEntry>,
@@ -215,7 +216,21 @@ impl<T: CdpTransport> CdpPage<T> {
         if AuditOrigin::from_url(string_field(&frame, "url")?).is_none_or(|actual| actual.as_str() != origin) {
             return Err(BrowserError::OriginOrRpMismatch);
         }
-        self.frame_document(&frame, epoch).await
+        let document = self.frame_document(&frame, epoch).await?;
+        self.verify_document(&document).await?;
+        Ok(document)
+    }
+
+    pub(crate) async fn verify_document(&self, document: &Document) -> Result<(), BrowserError> {
+        let (frame, _) = self.main_frame().await?;
+        let url = frame_url(&frame)?;
+        if AuditOrigin::from_url(&url) != AuditOrigin::from_url(&document.url) {
+            return Err(BrowserError::OriginOrRpMismatch);
+        }
+        if frame["id"] != document.frame_id || frame["loaderId"] != document.loader || url != document.url {
+            return Err(BrowserError::StaleElementRef);
+        }
+        self.ensure_epoch(document.epoch)
     }
 
     async fn main_frame(&self) -> Result<(Value, u64), BrowserError> {
@@ -227,10 +242,7 @@ impl<T: CdpTransport> CdpPage<T> {
     pub(crate) async fn frame_document(&self, frame: &Value, epoch: u64) -> Result<Document, BrowserError> {
         let frame_id = string_field(frame, "id")?;
         let loader = string_field(frame, "loaderId")?.to_owned();
-        let mut raw = string_field(frame, "url")?.to_owned();
-        if let Some(fragment) = frame["urlFragment"].as_str() {
-            raw.push_str(fragment);
-        }
+        let raw = frame_url(frame)?;
         self.scope.check_url(&raw)?;
         let world = self
             .call(
@@ -324,6 +336,27 @@ impl<T: CdpTransport> CdpPage<T> {
         data.refs.get(reference).cloned().ok_or(BrowserError::StaleElementRef)
     }
 
+    pub(crate) fn register_form_refs(&self, document: &Document, nodes: Vec<ElementRef>) -> Result<Vec<String>, BrowserError> {
+        let mut data = self.data.lock().expect("page data");
+        if data.epoch != document.epoch {
+            return Err(BrowserError::StaleElementRef);
+        }
+        data.form_generation += 1;
+        let generation = data.form_generation;
+        data.refs.clear();
+        let refs = nodes
+            .into_iter()
+            .enumerate()
+            .map(|(index, node)| {
+                let reference = format!("f{generation}-{index}");
+                data.refs.insert(reference.clone(), node);
+                reference
+            })
+            .collect();
+        data.refs_loader = Some(document.loader.clone());
+        Ok(refs)
+    }
+
     fn ensure_epoch(&self, epoch: u64) -> Result<(), BrowserError> {
         if self.data.lock().expect("host page data").epoch == epoch {
             Ok(())
@@ -405,7 +438,9 @@ impl<T: CdpTransport> CdpPage<T> {
 
     async fn extract_content(&self, document: &Document, request: &ObserveRequest) -> Result<(String, bool), BrowserError> {
         let expression = format!(
-            "({})({},{},{})",
+            "(()=>{{const autofilled={};const sensitive={};return ({})({},{},{});}})()",
+            include_str!("autofilled.js"),
+            include_str!("sensitive_field.js"),
             include_str!("content.js"),
             json!(request.view),
             request.max_content_bytes,
@@ -581,6 +616,14 @@ pub(crate) fn runtime_result(mut value: Value) -> Result<Value, BrowserError> {
         return Err(BrowserError::Protocol("Chromium script raised an exception".into()));
     }
     Ok(value["result"]["value"].take())
+}
+
+fn frame_url(frame: &Value) -> Result<String, BrowserError> {
+    let mut url = string_field(frame, "url")?.to_owned();
+    if let Some(fragment) = frame["urlFragment"].as_str() {
+        url.push_str(fragment);
+    }
+    Ok(url)
 }
 
 fn bad_response() -> BrowserError {

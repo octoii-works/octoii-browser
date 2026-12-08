@@ -74,6 +74,23 @@ impl CdpMethodPolicy {
     pub const HANDOFF_SCREENCAST_METHODS: &[&str] = &["Page.startScreencast", "Page.stopScreencast", "Page.screencastFrameAck"];
     pub const HANDOFF_SCREENCAST_EVENTS: &[&str] = &["Page.screencastFrame"];
 
+    /// Tab-scoped commands that the handoff relay can validate further by argument and document.
+    pub const HANDOFF_METHODS: &[&str] = &[
+        "Page.getFrameTree",
+        "Page.createIsolatedWorld",
+        "DOM.focus",
+        "DOM.resolveNode",
+        "DOM.describeNode",
+        "Runtime.evaluate",
+        "Runtime.callFunctionOn",
+        "Runtime.getProperties",
+        "Runtime.releaseObject",
+        "Runtime.releaseObjectGroup",
+        "Input.insertText",
+        "Input.dispatchKeyEvent",
+        "Input.dispatchMouseEvent",
+    ];
+
     #[must_use]
     pub fn is_allowed_method(method: &str) -> bool {
         Self::METHODS.contains(&method)

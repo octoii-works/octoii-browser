@@ -12,6 +12,7 @@ pub enum AuditActionKind {
     Act(BrowserActionKind),
     HandoffBegin,
     HandoffResolve,
+    InspectForms,
     SecretFill,
     HandoffScreencastStart,
     HandoffScreencastStop,

@@ -14,11 +14,8 @@ function (view, maxBytes, scoped) {
     const hidden = element => element.hidden || element.getAttribute('aria-hidden') === 'true' ||
         getComputedStyle(element).display === 'none' || getComputedStyle(element).visibility !== 'visible' ||
         getComputedStyle(element).opacity === '0';
-    const secret = element => ['password','hidden'].includes(element.type) ||
-        /(?:^|[-_])(?:csrf|xsrf|otp|token|secret|password|authorization)(?:$|[-_])/i.test(element.name ?? '') ||
-        (element.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/).some(token =>
-            ['current-password','new-password','one-time-code'].includes(token) || token.startsWith('cc-')
-        );
+    const secret = element => sensitive(element) || element.type === 'hidden' ||
+        /(?:^|[-_])(?:csrf|xsrf|otp|token|secret|password|authorization)(?:$|[-_])/i.test(element.name ?? '');
     const link = (element, attribute) => {
         try {
             const value = new URL(element.getAttribute(attribute), document.baseURI);
@@ -116,6 +113,8 @@ function (view, maxBytes, scoped) {
             default: return inner;
         }
     }
-    const content = root ? (markdown ? md(root, 0).trim() : html(root, 0)) : '';
+    const enclosingControl = root?.parentElement?.closest('textarea,select,button');
+    const content = root && !(enclosingControl && secret(enclosingControl)) ?
+        (markdown ? md(root, 0).trim() : html(root, 0)) : '';
     return {content, links, truncated};
 }

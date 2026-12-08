@@ -6,13 +6,13 @@ use std::{
 };
 
 use octoii_browser_bridge::{
-    BRIDGE_MAX_FRAME, BridgeClient, BridgeDaemon, BridgeEvent, BridgeFrame, BridgeMethod, CONTROL_MAX_FRAME, EXTENSION_MAX_FRAME,
-    PROTOCOL_VERSION, read_frame, write_frame,
+    BRIDGE_MAX_FRAME, BridgeClient, BridgeDaemon, BridgeEvent, BridgeFrame, BridgeMethod, CONTROL_MAX_FRAME, ControlClient,
+    EXTENSION_MAX_FRAME, PROTOCOL_VERSION, read_frame, write_frame,
 };
 use octoii_browser_cdp::UploadPolicy;
 use octoii_browser_core::{
-    BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, CdpMethodPolicy, HandoffReason, HandoffRequest,
-    HandoffResolution, HandoffState, MouseButton, ObserveRequest, ObserveView, OpenRequest, OriginPolicy, ScreenshotFormat,
+    AuditOrigin, BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, CdpMethodPolicy, HandoffReason,
+    HandoffRequest, HandoffResolution, HandoffState, MouseButton, ObserveRequest, ObserveView, OpenRequest, OriginPolicy, ScreenshotFormat,
     ScreenshotRequest, Viewport, WaitCondition, eval_digest,
 };
 use serde_json::{Value, json};
@@ -27,6 +27,7 @@ const REMOTE: &str = "https://8.8.8.8";
 const LOOPBACK: &str = "http://127.0.0.1:5173";
 const INTRANET: &str = "http://10.0.0.5:8080";
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
+const SECRET_OPTION: &str = "RemoteCanary-Select";
 
 #[tokio::test]
 async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
@@ -120,7 +121,7 @@ async fn privileged_native_handoff_detaches_after_fill_and_streams_only_while_wa
     let (notices, mut seen) = mpsc::channel(16);
     let extension = tokio::spawn(mock_extension(browser, events, notices));
     let agent = BridgeClient::new(path.clone());
-    let control = octoii_browser_bridge::ControlClient::new(path.clone());
+    let control = ControlClient::new(path.clone());
     wait_ready(&agent).await;
     send.send(FixtureEvent::Lend).await.unwrap();
     let handle = wait_for_lease(&agent, 9).await;
@@ -154,7 +155,7 @@ async fn privileged_native_handoff_detaches_after_fill_and_streams_only_while_wa
     assert_eq!(seen.recv().await, Some(-9));
     let secret = "RemoteCanary-9B";
     let fill = json!({"method":"secret_fill","params":{"handle":handle,"handoff_id":handoff_id,
-        "approval_id":"approved:one","operation":{"kind":"inject_and_submit","fields":[{"ref_id":reference,"value":secret,"clear_first":false}]}
+        "approval_id":"approved:one","operation":{"kind":"inject_and_submit","fields":[{"kind":"text","ref_id":reference,"value":secret}]}
     }});
     let fill_bytes = serde_json::to_vec(&fill).unwrap();
     let reply = control.request(&fill_bytes).await.unwrap();
@@ -169,11 +170,20 @@ async fn privileged_native_handoff_detaches_after_fill_and_streams_only_while_wa
         control.request(&fill_bytes).await.unwrap()["error"]["code"],
         "approval_expired_or_replayed"
     );
-    exercise_remote_stream(&path, &handle, &handoff_id, &send, &agent).await;
+    exercise_remote_forms(&control, &handle, &handoff_id, &mut seen).await;
+    exercise_remote_stream(&path, &handle, &handoff_id, &send, &agent, &mut seen).await;
     let stopped = serde_json::to_vec(&json!({"method":"screencast_stop","params":{"handle":handle,"handoff_id":handoff_id}})).unwrap();
     assert_eq!(control.request(&stopped).await.unwrap()["ok"], true);
+    assert_eq!(seen.recv().await, Some(-9));
+    exercise_remote_origin(&control, &handle, &handoff_id, &send, &mut seen).await;
     let audit = fs::read_to_string(log).unwrap();
     assert!(!audit.contains(secret));
+    assert!(!audit.contains(SECRET_OPTION));
+    assert!(!audit.contains("Expiration month"));
+    assert!(audit.lines().any(|line| {
+        let event = serde_json::from_str::<Value>(line).unwrap();
+        event["action_kind"] == "inspect_forms" && event["outcome"] == "ok" && event["origin"] == LENT && event["handoff_id"] == handoff_id
+    }));
     assert!(
         audit
             .lines()
@@ -183,12 +193,78 @@ async fn privileged_native_handoff_detaches_after_fill_and_streams_only_while_wa
     daemon.await.unwrap().unwrap();
 }
 
+async fn control_request(control: &ControlClient, request: Value) -> Value {
+    control.request(&serde_json::to_vec(&request).unwrap()).await.unwrap()
+}
+
+fn inspect_request(handle: &BrowserHandle, handoff_id: &str) -> Value {
+    json!({"method":"inspect_forms","params":{"handle":handle,"handoff_id":handoff_id}})
+}
+
+async fn exercise_remote_forms(control: &ControlClient, handle: &BrowserHandle, handoff_id: &str, seen: &mut mpsc::Receiver<i64>) {
+    let rejected = control_request(control, inspect_request(handle, "another-handoff")).await;
+    assert_eq!(rejected["error"]["code"], "handoff_not_active");
+    assert!(seen.try_recv().is_err());
+
+    let inspected = control_request(control, inspect_request(handle, handoff_id)).await;
+    assert_eq!(inspected["ok"], true, "{inspected}");
+    assert_eq!(inspected["result"]["origin"], LENT);
+    let form = &inspected["result"]["forms"][0];
+    let field = &form["fields"][0];
+    assert_eq!(field["control"], "select");
+    assert_eq!(field["label"], "Expiration month");
+    assert_eq!(field["has_value"], true);
+    assert!(!form.to_string().contains(SECRET_OPTION));
+    assert_eq!(seen.recv().await, Some(9));
+    assert_eq!(seen.recv().await, Some(-9));
+
+    let mut fill = json!({"method":"secret_fill","params":{"handle":handle,"handoff_id":handoff_id,
+        "approval_id":SECRET_OPTION,"operation":{"kind":"inject_and_submit","fields":[
+            {"kind":"select","ref_id":field["ref_id"],"values":[SECRET_OPTION]}
+        ],"submit_ref_id":form["submit_ref_id"]}
+    }});
+    let selected = control_request(control, fill.clone()).await;
+    assert_eq!(selected["ok"], true, "{selected}");
+    assert_eq!(seen.recv().await, Some(9));
+    assert_eq!(seen.recv().await, Some(-9));
+
+    fill["params"]["approval_id"] = json!("approved:stale");
+    let stale = control_request(control, fill).await;
+    assert_eq!(stale["error"]["code"], "stale_element_ref", "{stale}");
+    assert_eq!(seen.recv().await, Some(9));
+    assert_eq!(seen.recv().await, Some(-9));
+}
+
+async fn exercise_remote_origin(
+    control: &ControlClient,
+    handle: &BrowserHandle,
+    handoff_id: &str,
+    events: &mpsc::Sender<FixtureEvent>,
+    seen: &mut mpsc::Receiver<i64>,
+) {
+    for (url, outcome) in [(REMOTE, Some("origin_or_rp_mismatch")), (LENT, None)] {
+        let (moved, ready) = tokio::sync::oneshot::channel();
+        events.send(FixtureEvent::NavigateDetached(url, moved)).await.unwrap();
+        ready.await.unwrap();
+        let inspection = control_request(control, inspect_request(handle, handoff_id)).await;
+        if let Some(code) = outcome {
+            assert_eq!(inspection["error"]["code"], code, "{inspection}");
+            assert!(seen.try_recv().is_err());
+        } else {
+            assert_eq!(inspection["ok"], true, "{inspection}");
+            assert_eq!(seen.recv().await, Some(9));
+            assert_eq!(seen.recv().await, Some(-9));
+        }
+    }
+}
+
 async fn exercise_remote_stream(
     path: &std::path::Path,
     handle: &BrowserHandle,
     handoff_id: &str,
     events: &mpsc::Sender<FixtureEvent>,
     agent: &BridgeClient,
+    seen: &mut mpsc::Receiver<i64>,
 ) {
     let mut socket = tokio::net::UnixStream::connect(path).await.unwrap();
     send_control_request(&mut socket, json!({
@@ -197,6 +273,21 @@ async fn exercise_remote_stream(
         },
     })).await;
     assert_eq!(next_control_frame(&mut socket).await["ok"], true);
+    assert_eq!(seen.recv().await, Some(9));
+    let control = ControlClient::new(path.to_owned());
+    let inspection = control_request(&control, inspect_request(handle, handoff_id)).await;
+    assert_eq!(inspection["ok"], true, "{inspection}");
+    let second_step = control_request(
+        &control,
+        json!({"method":"secret_fill","params":{"handle":handle,"handoff_id":handoff_id,
+            "approval_id":"approved:second-step","operation":{"kind":"inject_and_submit","fields":[
+                {"kind":"select","ref_id":inspection["result"]["forms"][0]["fields"][0]["ref_id"],"values":[SECRET_OPTION]}
+            ]}
+        }}),
+    )
+    .await;
+    assert_eq!(second_step["ok"], true, "{second_step}");
+    assert!(seen.try_recv().is_err());
     assert!(matches!(
         agent.act(handle, BrowserAction::Back).await,
         Err(BrowserError::HandoffPending)
@@ -609,6 +700,7 @@ enum FixtureEvent {
     Adopt { id: i64, opener: i64 },
     ReclaimTab(i64),
     Cross,
+    NavigateDetached(&'static str, tokio::sync::oneshot::Sender<()>),
     Continue(String),
     Reclaim(String),
 }
@@ -617,6 +709,8 @@ struct FixtureTab {
     url: String,
     loader: u32,
     attached: bool,
+    handoff_origin: Option<String>,
+    selection_applied: bool,
 }
 
 impl FixtureTab {
@@ -625,6 +719,17 @@ impl FixtureTab {
             url: url.trim_end_matches('/').to_owned() + "/",
             loader: 1,
             attached: true,
+            handoff_origin: None,
+            selection_applied: false,
+        }
+    }
+
+    fn check_handoff_origin(&self) -> Result<(), BrowserError> {
+        let origin = AuditOrigin::from_url(&self.url);
+        if self.handoff_origin.as_deref() == origin.as_ref().map(AuditOrigin::as_str) && origin.is_some() {
+            Ok(())
+        } else {
+            Err(BrowserError::OriginOrRpMismatch)
         }
     }
 }
@@ -649,8 +754,10 @@ async fn mock_extension(browser: DuplexStream, mut events: mpsc::Receiver<Fixtur
         loop {
             tokio::select! {
                 Some(BridgeFrame::Request {id,method,params})=incoming.recv()=>{
-                    let result=fixture_request(&mut tabs,method,&params,&seen).await;
-                    let reply=BridgeFrame::Response {id,ok:true,result:Some(result),error:None};
+                    let reply=match fixture_request(&mut tabs,method,&params,&seen).await {
+                        Ok(result) => BridgeFrame::Response {id,ok:true,result:Some(result),error:None},
+                        Err(error) => BridgeFrame::Response {id,ok:false,result:None,error:Some(error)},
+                    };
                     write_frame(&mut writer,&reply,BRIDGE_MAX_FRAME).await.unwrap();
                 }
                 Some(event)=events.recv()=>{
@@ -665,9 +772,14 @@ async fn mock_extension(browser: DuplexStream, mut events: mpsc::Receiver<Fixtur
     tokio::select! {()=read=>{},()=run=>{}}
 }
 
-async fn fixture_request(tabs: &mut HashMap<i64, FixtureTab>, method: BridgeMethod, params: &Value, seen: &mpsc::Sender<i64>) -> Value {
+async fn fixture_request(
+    tabs: &mut HashMap<i64, FixtureTab>,
+    method: BridgeMethod,
+    params: &Value,
+    seen: &mpsc::Sender<i64>,
+) -> Result<Value, BrowserError> {
     let tab = params["tab_id"].as_i64().unwrap_or_default();
-    match method {
+    Ok(match method {
         BridgeMethod::Open => {
             let origin = params["origin"].as_str().unwrap();
             assert!([REMOTE, LOOPBACK, INTRANET].contains(&origin), "{origin}");
@@ -683,18 +795,32 @@ async fn fixture_request(tabs: &mut HashMap<i64, FixtureTab>, method: BridgeMeth
             cdp_reply(state, method, &params["params"])
         }
         BridgeMethod::HandoffRemoteAttach => {
-            tabs.get_mut(&tab).unwrap().attached = true;
+            let state = tabs.get_mut(&tab).unwrap();
+            assert!(!state.attached);
+            state.check_handoff_origin()?;
+            state.attached = true;
             seen.send(tab).await.unwrap();
             Value::Null
         }
-        BridgeMethod::HandoffRemoteDetach | BridgeMethod::HandoffBegin => {
-            tabs.get_mut(&tab).unwrap().attached = false;
+        BridgeMethod::HandoffRemoteDetach => {
+            let state = tabs.get_mut(&tab).unwrap();
+            if std::mem::take(&mut state.attached) {
+                seen.send(-tab).await.unwrap();
+            }
+            state.check_handoff_origin()?;
+            Value::Null
+        }
+        BridgeMethod::HandoffBegin => {
+            let state = tabs.get_mut(&tab).unwrap();
+            state.attached = false;
+            state.handoff_origin = params["state"]["origin"].as_str().map(str::to_owned);
             seen.send(-tab).await.unwrap();
             Value::Null
         }
         BridgeMethod::HandoffRemoteCall => {
             let state = tabs.get_mut(&tab).unwrap();
             assert!(state.attached);
+            state.check_handoff_origin()?;
             let method = params["command"].as_str().unwrap();
             cdp_reply(state, method, &params["params"])
         }
@@ -708,7 +834,7 @@ async fn fixture_request(tabs: &mut HashMap<i64, FixtureTab>, method: BridgeMeth
             Value::Null
         }
         other => panic!("unexpected native request {other:?}"),
-    }
+    })
 }
 
 fn fixture_event(tabs: &mut HashMap<i64, FixtureTab>, event: FixtureEvent) -> Vec<BridgeEvent> {
@@ -760,9 +886,18 @@ fn fixture_event(tabs: &mut HashMap<i64, FixtureTab>, event: FixtureEvent) -> Ve
             tab_id: 9,
             url: REMOTE.into(),
         }],
+        FixtureEvent::NavigateDetached(url, moved) => {
+            let state = tabs.get_mut(&9).unwrap();
+            assert!(!state.attached);
+            state.url = url.into();
+            state.loader += 1;
+            moved.send(()).unwrap();
+            Vec::new()
+        }
         FixtureEvent::Continue(handoff_id) => {
             let state = tabs.get_mut(&9).unwrap();
             state.attached = true;
+            state.handoff_origin = None;
             vec![BridgeEvent::HandoffResolved {
                 tab_id: 9,
                 handoff_id,
@@ -793,7 +928,37 @@ fn cdp_reply(tab: &mut FixtureTab, method: &str, params: &Value) -> Value {
             "value":{"value":"ordinary"},"properties":[{"name":"focusable","value":{"value":true}}],
         }]}),
         "DOM.resolveNode" => json!({"object":{"objectId":"node"}}),
+        "DOM.describeNode" if tab.handoff_origin.is_some() => {
+            assert_eq!(params["depth"], 0);
+            match params["objectId"].as_str().unwrap() {
+                "select" => json!({"node":{"backendNodeId":8}}),
+                "submit" => json!({"node":{"backendNodeId":9}}),
+                _ => panic!("unexpected form object"),
+            }
+        }
+        "Runtime.getProperties" => {
+            assert_eq!(params, &json!({"objectId":"inspection","ownProperties":true}));
+            fixture_form_properties()
+        }
         "DOM.getNodeForLocation" => json!({"backendNodeId":7}),
+        "Runtime.callFunctionOn" if params["functionDeclaration"] == octoii_browser_cdp::INSPECT_FORMS => {
+            assert_eq!(params["arguments"], json!([{"value":tab.url}]));
+            assert_eq!(params["objectGroup"], "octoii-forms");
+            assert_eq!(params["returnByValue"], false);
+            json!({"result":{"objectId":"inspection"}})
+        }
+        "Runtime.callFunctionOn" if params["functionDeclaration"] == octoii_browser_cdp::SELECT_TRUSTED => {
+            assert_eq!(params["arguments"], json!([{"value":tab.url},{"value":[SECRET_OPTION]}]));
+            tab.selection_applied = true;
+            json!({"result":{"value":true}})
+        }
+        "Runtime.callFunctionOn" if params["functionDeclaration"] == octoii_browser_cdp::SUBMIT_TRUSTED => {
+            assert_eq!(params["arguments"], json!([{"value":tab.url},{"value":"injected"}]));
+            assert!(std::mem::take(&mut tab.selection_applied));
+            tab.loader += 1;
+            tab.url = format!("{LENT}/step-two");
+            json!({"result":{"value":true}})
+        }
         "Runtime.callFunctionOn" if params["functionDeclaration"] == octoii_browser_cdp::CONFIRM_FOCUSED => {
             json!({"result":{"value":true}})
         }
@@ -820,6 +985,23 @@ fn cdp_reply(tab: &mut FixtureTab, method: &str, params: &Value) -> Value {
         }
         _ => json!({}),
     }
+}
+
+fn fixture_form_properties() -> Value {
+    let metadata = json!({"origin":LENT,"forms":[{
+        "kind":"payment","action_origin":LENT,
+        "fields":[{
+            "ref_id":"n0","control":"select","input_type":"select-one","autocomplete":["cc-exp-month"],
+            "name_hint":"month","label":"Expiration month","has_value":true,"autofilled":false,"sensitive":true,
+            "options":{"labels":["January"],"count":1}
+        }],
+        "submit_ref_id":"n1","webauthn_trigger_ref_id":null
+    }]});
+    json!({"result":[
+        {"name":"metadata","value":{"value":metadata.to_string()}},
+        {"name":"n0","value":{"objectId":"select"}},
+        {"name":"n1","value":{"objectId":"submit"}}
+    ]})
 }
 
 fn runtime_eval(tab: &FixtureTab, expression: &str) -> Value {

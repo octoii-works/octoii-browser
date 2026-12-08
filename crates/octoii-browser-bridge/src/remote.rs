@@ -1,21 +1,25 @@
 use std::{
     fmt,
+    future::Future,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use octoii_browser_cdp::{
+    ApprovalLedger, CONFIRM_FOCUSED, INSPECT_FORMS, SELECT_FOCUSED, SELECT_TRUSTED, SUBMIT_TRUSTED, screencast_arguments,
+};
 use octoii_browser_core::{
     AuditActionKind, AuditEvent, AuditOrigin, AuditOutcome, HumanInputEvent, ScreencastConfig, ScreencastFormat, ScreenshotArtifact,
     ScreenshotFormat, SecretFillRequest,
 };
 use tokio::sync::broadcast;
+use zeroize::Zeroizing;
 
 use super::{
     Arc, AuditSink, BoxFuture, BridgeMethod, BrowserError, BrowserHandle, CdpMethodPolicy, ControlHandler, HandoffState, HashMap, JoinSet,
     Mutex, Ordering, Session, Value, WaitParams, Weak, json,
 };
-use crate::{AuditFanout, ControlEvent, ControlOutput, ControlReply, ControlRequest, ControlSubscription};
-use octoii_browser_cdp::{ApprovalLedger, screencast_arguments};
+use crate::{AuditFanout, ControlEvent, ControlOutput, ControlReply, ControlRequest, ControlSubscription, protocol::encode};
 
 pub(super) type Changes = broadcast::Sender<ControlEvent>;
 
@@ -112,7 +116,7 @@ impl HandoffBridge {
         id: Option<&str>,
         origin: Option<&str>,
         result: &Result<T, BrowserError>,
-        approval: Option<&str>,
+        approval_source: Option<&str>,
     ) {
         self.audit.record(AuditEvent {
             timestamp_ms: now_ms(),
@@ -124,7 +128,7 @@ impl HandoffBridge {
             origin: origin.and_then(AuditOrigin::from_url),
             action_kind,
             outcome: AuditOutcome::from(result),
-            approval_source: approval.map(|id| format!("remote_approval:{id}")),
+            approval_source: approval_source.map(str::to_owned),
             artifact_blake3: None,
         });
     }
@@ -146,24 +150,29 @@ pub(super) fn now_ms() -> u64 {
     u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()).unwrap_or(u64::MAX)
 }
 
-pub(super) fn is_allowed_remote(method: &str, params: &Value) -> bool {
-    CdpMethodPolicy::HANDOFF_SCREENCAST_METHODS.contains(&method)
-        || matches!(
-            method,
-            "Page.getFrameTree"
-                | "Page.createIsolatedWorld"
-                | "DOM.focus"
-                | "DOM.resolveNode"
-                | "Runtime.releaseObject"
-                | "Input.insertText"
-                | "Input.dispatchKeyEvent"
-                | "Input.dispatchMouseEvent"
-        )
-        || method == "Runtime.evaluate" && params["expression"] == "location.href"
-        || method == "Runtime.callFunctionOn"
-            && params["functionDeclaration"]
-                .as_str()
-                .is_some_and(|script| [octoii_browser_cdp::CONFIRM_FOCUSED, octoii_browser_cdp::SELECT_FOCUSED].contains(&script))
+fn is_allowed_remote(method: &str, params: &Value) -> bool {
+    if !CdpMethodPolicy::HANDOFF_METHODS.contains(&method) && !CdpMethodPolicy::HANDOFF_SCREENCAST_METHODS.contains(&method) {
+        return false;
+    }
+    match method {
+        "Runtime.evaluate" => params["expression"] == "location.href",
+        "Runtime.callFunctionOn" => params["functionDeclaration"]
+            .as_str()
+            .is_some_and(|script| [CONFIRM_FOCUSED, SELECT_FOCUSED, INSPECT_FORMS, SELECT_TRUSTED, SUBMIT_TRUSTED].contains(&script)),
+        "Runtime.getProperties" => params["ownProperties"] == true && params["objectId"].is_string(),
+        "DOM.describeNode" => params["depth"] == 0 && params["objectId"].is_string(),
+        "Runtime.releaseObjectGroup" => params["objectGroup"] == "octoii-forms",
+        _ => true,
+    }
+}
+
+async fn finish_remote_operation<T: Send + 'static>(
+    operation: impl Future<Output = Result<T, BrowserError>> + Send + 'static,
+) -> Result<T, BrowserError> {
+    // Complete attachment cleanup even when the requesting socket closes.
+    tokio::spawn(operation)
+        .await
+        .map_err(|_| BrowserError::Protocol("remote handoff operation did not complete".into()))?
 }
 
 impl ControlHandler for RemoteControl {
@@ -171,8 +180,13 @@ impl ControlHandler for RemoteControl {
         Box::pin(async move {
             let session = &self.0;
             let value = match request {
+                ControlRequest::InspectForms { handle, handoff_id } => {
+                    let session = session.clone();
+                    finish_remote_operation(async move { session.inspect_forms(&handle, &handoff_id).await }).await?
+                }
                 ControlRequest::SecretFill(request) => {
-                    session.secret_fill(request).await?;
+                    let session = session.clone();
+                    finish_remote_operation(async move { session.secret_fill(request).await }).await?;
                     Value::Null
                 }
                 ControlRequest::ScreencastStart {
@@ -204,7 +218,7 @@ impl ControlHandler for RemoteControl {
                     handoff_id,
                     resolution,
                 } => {
-                    let (id, _, _locked) = session.operation(&handle).await?;
+                    let (id, _, locked) = session.operation(&handle).await?;
                     session.waiting_origin(id, &handoff_id)?;
                     session.stop_remote(id, &handoff_id).await?;
                     session
@@ -213,6 +227,7 @@ impl ControlHandler for RemoteControl {
                             json!({"tab_id":id,"handoff_id":handoff_id,"resolution":resolution}),
                         )
                         .await?;
+                    drop(locked);
                     return Ok(ControlOutput::Reply(session.wait(WaitParams { handle, handoff_id }).await?));
                 }
                 ControlRequest::PasskeyList
@@ -244,17 +259,7 @@ impl ControlHandler for RemoteControl {
 
 impl Session {
     fn waiting_origin(&self, id: i64, handoff_id: &str) -> Result<String, BrowserError> {
-        let leases = self.leases.lock().expect("tab leases");
-        let lease = leases.tab(id)?;
-        match lease.state() {
-            HandoffState::WaitingForHuman {
-                handoff_id: current,
-                origin,
-                expires_at_ms,
-                ..
-            } if current == handoff_id && expires_at_ms.is_none_or(|deadline| deadline > now_ms()) => Ok(origin),
-            _ => Err(BrowserError::HandoffNotActive),
-        }
+        self.leases.lock().expect("tab leases").tab(id)?.waiting_origin(handoff_id)
     }
 
     async fn attach_remote(&self, id: i64, handoff_id: &str) -> Result<(), BrowserError> {
@@ -268,13 +273,12 @@ impl Session {
         }
         let result = self
             .native(BridgeMethod::HandoffRemoteAttach, json!({"tab_id":id,"handoff_id":handoff_id}))
-            .await;
+            .await
+            .and_then(|_| self.waiting_origin(id, handoff_id).map(|_| ()));
         if result.is_err() {
             let _ = self.stop_remote(id, handoff_id).await;
         }
-        result?;
-        self.waiting_origin(id, handoff_id)?;
-        Ok(())
+        result
     }
 
     pub(super) async fn stop_remote(&self, id: i64, handoff_id: &str) -> Result<(), BrowserError> {
@@ -303,14 +307,18 @@ impl Session {
         let detached = self
             .native(BridgeMethod::HandoffRemoteDetach, json!({"tab_id":id,"handoff_id":handoff_id}))
             .await;
-        detached?;
-        if let Ok(lease) = self.leases.lock().expect("tab leases").tab_mut(id) {
+        if matches!(
+            detached,
+            Ok(_) | Err(BrowserError::OriginOrRpMismatch | BrowserError::TabNotLeased | BrowserError::HandoffNotActive)
+        ) && let Ok(lease) = self.leases.lock().expect("tab leases").tab_mut(id)
+            && lease.remote_id.as_deref() == Some(handoff_id)
+        {
             lease.remote_id = None;
         }
-        Ok(())
+        detached.map(|_| ())
     }
 
-    async fn remote_call(&self, id: i64, handoff_id: &str, command: &str, params: Value) -> Result<Value, BrowserError> {
+    pub(super) async fn remote_call(&self, id: i64, handoff_id: &str, command: &str, params: Value) -> Result<Value, BrowserError> {
         if !is_allowed_remote(command, &params) {
             return Err(BrowserError::PolicyDenied("remote browser command is outside the allowlist".into()));
         }
@@ -323,26 +331,75 @@ impl Session {
         .await
     }
 
+    async fn with_remote<T>(
+        &self,
+        id: i64,
+        handoff_id: &str,
+        action: impl Future<Output = Result<T, BrowserError>>,
+    ) -> Result<T, BrowserError> {
+        if self.human.generation(id).is_some() {
+            return action.await;
+        }
+        self.attach_remote(id, handoff_id).await?;
+        let outcome = action.await;
+        let detached = self.stop_remote(id, handoff_id).await;
+        match (outcome, detached) {
+            (_, Err(BrowserError::OriginOrRpMismatch)) => Err(BrowserError::OriginOrRpMismatch),
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+            (Ok(value), Ok(())) => Ok(value),
+        }
+    }
+
+    async fn inspect_forms(&self, handle: &BrowserHandle, handoff_id: &str) -> Result<Value, BrowserError> {
+        let (id, page, _operation) = self.operation(handle).await?;
+        let origin = self.waiting_origin(id, handoff_id)?;
+        let result = self
+            .with_remote(id, handoff_id, page.trusted_inspect_forms(&origin))
+            .await
+            .and_then(|(inspection, loader)| {
+                let mut leases = self.leases.lock().expect("tab leases");
+                let lease = leases.tab_mut(id)?;
+                lease.waiting_origin(handoff_id)?;
+                lease.handoff_loader = Some(loader);
+                encode(inspection)
+            });
+        self.human.record(
+            handle,
+            AuditActionKind::InspectForms,
+            Some(handoff_id),
+            Some(&origin),
+            &result,
+            None,
+        );
+        result
+    }
+
     async fn secret_fill(&self, request: SecretFillRequest) -> Result<(), BrowserError> {
         let (id, page, _operation) = self.operation(&request.handle).await?;
-        let origin = self.waiting_origin(id, &request.handoff_id)?;
+        let (origin, loader) = {
+            let leases = self.leases.lock().expect("tab leases");
+            let lease = leases.tab(id)?;
+            (lease.waiting_origin(&request.handoff_id)?, lease.handoff_loader.clone())
+        };
         self.human
             .approvals
             .consume(&request.approval_id, request.expires_at_ms, now_ms())?;
-        let result = async {
-            self.attach_remote(id, &request.handoff_id).await?;
-            let filled = page.trusted_fill(&origin, request.operation).await;
-            let cleanup = self.stop_remote(id, &request.handoff_id).await;
-            filled.and(cleanup)
-        }
-        .await;
+        let source = Zeroizing::new(format!("remote_approval:{}", request.approval_id));
+        let approval_source = (!request.operation.contains_secret_in(&source)).then_some(source.as_str());
+        let result = self
+            .with_remote(
+                id,
+                &request.handoff_id,
+                page.trusted_fill(&origin, loader.as_deref(), request.operation),
+            )
+            .await;
         self.human.record(
             &request.handle,
             AuditActionKind::SecretFill,
             Some(&request.handoff_id),
             Some(&origin),
             &result,
-            Some(&request.approval_id),
+            approval_source,
         );
         result
     }

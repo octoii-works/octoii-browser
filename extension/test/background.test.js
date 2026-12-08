@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { INSPECT_FORMS, SELECT_TRUSTED, SUBMIT_TRUSTED } from "../dist/handoff-scripts.js";
 
 const origin = "https://app.example.com";
 const otherOrigin = "https://other.example.net";
@@ -103,6 +104,7 @@ async function fixture({ grants = [], resolveOrigin = (url) => new URL(url).orig
         assert.equal(attached.has(tabId), false);
         attached.add(tabId);
         operations.push(["attach", tabId]);
+        await hooks.attach?.(tabId);
       },
       async detach(target) {
         const { tabId } = target;
@@ -462,7 +464,7 @@ test("remote screencast and input require explicit access to the matching handof
     assert.equal((await f.call("handoff.remote_attach", { ...remote, handoff_id })).error.code, "handoff_not_active");
   }
   f.update(2, { pendingUrl: otherOrigin });
-  assert.equal((await f.call("handoff.remote_attach", remote)).error.code, "policy_denied");
+  assert.equal((await f.call("handoff.remote_attach", remote)).error.code, "origin_or_rp_mismatch");
   delete f.tabs.get(2).pendingUrl;
   assert.ok((await f.call("handoff.remote_attach", remote)).ok);
   assert.equal((await f.call("handoff.remote_detach", { ...remote, handoff_id: "stale" })).error.code, "handoff_not_active");
@@ -533,6 +535,99 @@ test("remote screencast and input require explicit access to the matching handof
   assert.equal((await remoteCall(f, "Input.insertText", { text: secret })).error.code, "handoff_not_active");
   assert.ok((await f.call("handoff.remote_detach", remote)).ok);
   assert.equal(f.events.filter(({ kind }) => kind === "cdp_event").length, 1);
+});
+
+test("form inspection only forwards golden scripts and document-scoped result handles", async () => {
+  const f = await fixture();
+  await startRemoteScreen(f);
+  const url = f.tabs.get(2).url;
+  const metadata = JSON.stringify({ origin, forms: [] });
+  f.hooks.command = (_tab, command, params) => {
+    switch (command) {
+      case "Page.createIsolatedWorld": return { executionContextId: 7 };
+      case "Runtime.callFunctionOn":
+        if (params.functionDeclaration === INSPECT_FORMS) {
+          assert.deepEqual(params, { executionContextId: 7, functionDeclaration: INSPECT_FORMS,
+            arguments: [{ value: url }], returnByValue: false, objectGroup: "octoii-forms" });
+          return { result: { objectId: "inspection", description: "discard" } };
+        }
+        if (params.functionDeclaration === SUBMIT_TRUSTED) {
+          f.update(2, { url: origin + "/next", loader: "next" });
+        } else {
+          assert.deepEqual(params, { objectId: "control", functionDeclaration: SELECT_TRUSTED,
+            arguments: [{ value: url }, { value: ["choice"] }], returnByValue: true });
+        }
+        return { result: { value: true, description: "discard" } };
+      case "Runtime.getProperties":
+        assert.deepEqual(params, { objectId: "inspection", ownProperties: true });
+        return { result: [
+          { name: "metadata", value: { value: metadata }, get: { objectId: "discard" } },
+          { name: "n0", value: { subtype: "node", objectId: "node", description: "discard" } },
+          { name: "unexpected", value: { subtype: "node", objectId: "discard" } },
+        ], internalProperties: [{ value: "discard" }] };
+      case "DOM.describeNode":
+        assert.deepEqual(params, { objectId: "node", depth: 0 });
+        return { node: { backendNodeId: 5, attributes: ["value", "discard"] } };
+      case "DOM.resolveNode": return { object: { objectId: "control" } };
+      case "Runtime.releaseObjectGroup":
+        assert.deepEqual(params, { objectGroup: "octoii-forms" });
+        return {};
+      default: throw new Error(command);
+    }
+  };
+  assert.ok((await remoteCall(f, "Page.createIsolatedWorld", { frameId: "2" })).ok);
+  const inspect = {
+    executionContextId: 7, functionDeclaration: INSPECT_FORMS, arguments: [{ value: url, objectId: "discard" }],
+    returnByValue: false, objectGroup: "octoii-forms",
+  };
+  for (const params of [
+    { ...inspect, functionDeclaration: INSPECT_FORMS + " " },
+    { ...inspect, executionContextId: 42 },
+    { ...inspect, arguments: [{ value: origin + "/old" }] },
+    { ...inspect, objectId: "discard" },
+  ]) {
+    assert.equal((await remoteCall(f, "Runtime.callFunctionOn", params)).error.code, "policy_denied");
+  }
+  assert.deepEqual((await remoteCall(f, "Runtime.callFunctionOn", inspect)).result, { result: { objectId: "inspection" } });
+  assert.equal((await remoteCall(f, "Runtime.getProperties", { objectId: "node", ownProperties: true })).error.code, "policy_denied");
+  assert.equal((await remoteCall(f, "Runtime.getProperties", { objectId: "inspection" })).error.code, "policy_denied");
+  assert.deepEqual((await remoteCall(f, "Runtime.getProperties", { objectId: "inspection", ownProperties: true })).result, {
+    result: [{ name: "metadata", value: { value: metadata } }, { name: "n0", value: { objectId: "node" } }],
+  });
+  for (const params of [{ objectId: "discard", depth: 0 }, { objectId: "node", depth: -1 }, { backendNodeId: 5, depth: 0 }]) {
+    assert.equal((await remoteCall(f, "DOM.describeNode", params)).error.code, "policy_denied");
+  }
+  assert.deepEqual((await remoteCall(f, "DOM.describeNode", { objectId: "node", depth: 0, pierce: true })).result, {
+    node: { backendNodeId: 5 },
+  });
+  assert.equal((await remoteCall(f, "Runtime.releaseObjectGroup", { objectGroup: "discard" })).error.code, "policy_denied");
+  assert.ok((await remoteCall(f, "Runtime.releaseObjectGroup", { objectGroup: "octoii-forms" })).ok);
+  assert.equal((await remoteCall(f, "DOM.describeNode", { objectId: "node", depth: 0 })).error.code, "policy_denied");
+
+  const select = { objectId: "control", functionDeclaration: SELECT_TRUSTED,
+    arguments: [{ value: url }, { value: ["choice"], objectId: "discard" }] };
+  assert.equal((await remoteCall(f, "Runtime.callFunctionOn", select)).error.code, "policy_denied");
+  assert.ok((await remoteCall(f, "DOM.resolveNode", { backendNodeId: 5, executionContextId: 7 })).ok);
+  assert.equal((await remoteCall(f, "Runtime.callFunctionOn", { ...select, arguments: [{ value: url }, { value: [42] }] }))
+    .error.code, "policy_denied");
+  assert.deepEqual((await remoteCall(f, "Runtime.callFunctionOn", select)).result, { result: { value: true } });
+  assert.deepEqual((await remoteCall(f, "Runtime.callFunctionOn", { ...select, functionDeclaration: SUBMIT_TRUSTED,
+    arguments: [{ value: url }, { value: "autofilled" }] })).result, { result: { value: true } });
+  assert.equal((await remoteCall(f, "Runtime.callFunctionOn", select)).error.code, "stale_element_ref");
+  assert.ok(f.attached.has(2));
+});
+
+test("a cross-origin redirect during remote attach returns the origin mismatch and detaches", async () => {
+  const f = await fixture();
+  assert.ok((await f.popup({ kind: "lend", tab_id: 2 })).ok);
+  assert.ok((await f.call("handoff.begin", { tab_id: 2, state })).ok);
+  f.hooks.attach = async (id) => {
+    await tick();
+    f.update(id, { url: otherOrigin, status: "complete" });
+  };
+  assert.equal((await f.call("handoff.remote_attach", remote)).error.code, "origin_or_rp_mismatch");
+  assert.equal(f.attached.has(2), false);
+  assert.equal(f.events.at(-1).kind, "tab_reclaimed");
 });
 
 for (const resolution of ["continue", "reclaim"]) {

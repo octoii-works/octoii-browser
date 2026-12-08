@@ -992,6 +992,10 @@ fn attached_target(tasks: &mut JoinSet<()>, host: Arc<HostProcess>, target: Atta
 }
 
 #[cfg(test)]
+#[path = "host/autofill_tests.rs"]
+mod autofill_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 

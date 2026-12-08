@@ -174,7 +174,7 @@ async fn apply_approval(host: &HostBackend, tab: &BrowserHandle, id: &str, passw
         approval_id: approval_id.into(),
         expires_at_ms,
         operation: SecretFillOperation::InjectAndSubmit {
-            fields: vec![SecretField {
+            fields: vec![SecretField::Text {
                 ref_id: password.to_owned(),
                 value: SecretText::new(CANARY.into()),
                 clear_first: true,
