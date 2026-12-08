@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 rust-version = "1.100"
 license-file = "LICENSE"
@@ -18,10 +18,10 @@ readme = "README.md"
 publish = ["crates-io"]
 
 [workspace.dependencies]
-octoii-browser-cdp = { version = "0.0.3", path = "crates/octoii-browser-cdp" }
-octoii-browser-bridge = { version = "0.0.3", path = "crates/octoii-browser-bridge" }
-octoii-browser-mcp = { version = "0.0.3", path = "crates/octoii-browser-mcp" }
-octoii-browser-core = { version = "0.0.3", path = "crates/octoii-browser-core" }
+octoii-browser-cdp = { version = "0.0.4", path = "crates/octoii-browser-cdp" }
+octoii-browser-bridge = { version = "0.0.4", path = "crates/octoii-browser-bridge" }
+octoii-browser-mcp = { version = "0.0.4", path = "crates/octoii-browser-mcp" }
+octoii-browser-core = { version = "0.0.4", path = "crates/octoii-browser-core" }
 
 clap = { version = "4.5", features = ["derive"] }
 schemars = "1"

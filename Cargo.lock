@@ -1085,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "octoii-browser-bridge"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.4",
@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "octoii-browser-cdp"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "octoii-browser-cli"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "clap",
  "libc",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "octoii-browser-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "octoii-browser-mcp"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.22.1",
  "blake3",
