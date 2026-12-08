@@ -46,6 +46,8 @@ A handoff suspends agent actions and metadata reads are limited to its state. Th
 
 Trusted peers can call `InspectForms` while a handoff is waiting. It returns top-level field and form metadata, including Chromium autofill status and whether a value is present. Each inspection refreshes element references on the exact handoff origin. A later fill rejects navigation away from the inspected document. Re-inspect each same-origin step to obtain fresh references. Trusted fill accepts text and select values, while autofilled submission checks the same form for a browser-filled field before activating its submit control. Agent views conceal native autofill values and screenshots cover the corresponding inputs.
 
+The core credential planner maps explicit autocomplete tokens to fields in one same-origin form, with narrow fallback for password and email inputs. The operator-side `credential` CLI resolves values through a selected provider and sends the resulting operation over authenticated control. The 1Password adapter checks the item ID and exact origin before asking `op` for values and checks them again on the returned item. Other stores can implement the single-request command protocol. Provider subprocesses and their bounded response buffers stay in the operator process.
+
 Host uses Chrome's virtual authenticator for credentials deliberately registered for the agent. The platform provider persists key material in macOS Keychain. The external provider returns a newly registered key once to the authenticated control peer, which stores it and supplies it on each approved assertion. Host checks the credential ID and exact relying party, consumes the approval once and removes the authenticator after the first assertion event. The external peer persists the returned signing counter. Chrome provides no atomic signing limit before removal. Audit events carry a credential ID digest.
 
 Durable idempotency receipts for MCP mutations are written before replies. JSONL audits use owner-only files, bounded rotation, and metadata fields to correlate effects and handoffs. `SubscribeAudit` streams the same metadata over trusted control and skips old events when its 256-event buffer overruns.
@@ -59,4 +61,4 @@ The launcher can put Host in a private scratch directory with an inherited contr
 
 Select `--chromium-sandbox external` only when the launcher supplies the outer isolation. The default uses Chromium's multiprocess sandbox.
 
-See the [README](../README.md) for commands, [RFC-0002](rfcs/0002-agent-os-interop.md) for the interop and handoff contracts, and [RFC-0003](rfcs/0003-platform-and-pluggable-architecture.md) for providers and managed installation.
+See the [README](../README.md) for commands, [RFC-0002](rfcs/0002-agent-os-interop.md) for interop and handoff, [RFC-0003](rfcs/0003-platform-and-pluggable-architecture.md) for platform setup, and [RFC-0004](rfcs/0004-unified-credential-and-autofill-plane.md) for credentials and autofill.

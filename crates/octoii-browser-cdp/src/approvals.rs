@@ -11,8 +11,8 @@ pub struct ApprovalLedger {
 
 impl ApprovalLedger {
     /// # Errors
-    /// Rejects expired, malformed or already-consumed approvals.
-    pub fn consume(&self, id: &str, expires_at_ms: Option<u64>, now_ms: u64) -> Result<(), BrowserError> {
+    /// Rejects expired or malformed approvals.
+    pub fn validate(id: &str, expires_at_ms: Option<u64>, now_ms: u64) -> Result<(), BrowserError> {
         if id.is_empty()
             || id.len() > 128
             || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
@@ -20,6 +20,13 @@ impl ApprovalLedger {
         {
             return Err(BrowserError::ApprovalExpiredOrReplayed);
         }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Rejects expired, malformed or already-consumed approvals.
+    pub fn consume(&self, id: &str, expires_at_ms: Option<u64>, now_ms: u64) -> Result<(), BrowserError> {
+        Self::validate(id, expires_at_ms, now_ms)?;
         let mut spent = self
             .spent
             .lock()

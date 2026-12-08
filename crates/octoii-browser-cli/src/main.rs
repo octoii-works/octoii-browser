@@ -1,6 +1,7 @@
 //! Unified CLI, MCP and Chromium Native Messaging entry points.
 
 mod browser_install;
+mod credential;
 mod setup;
 mod trusted;
 
@@ -100,6 +101,9 @@ enum Command {
     Setup(setup::Setup),
     /// Install an official Chrome for Testing binary.
     InstallBrowser(browser_install::InstallBrowser),
+    /// Inspect forms and perform approved fills from a trusted operator process.
+    #[command(subcommand)]
+    Credential(Box<credential::CredentialCommand>),
     /// Report Chromium, Native Messaging and bridge status.
     Doctor,
     /// Open a tab in the connected user browser.
@@ -427,6 +431,7 @@ async fn run_command(cli: Cli, inherited: Option<OwnedFd>) -> CliResult<()> {
         }
         Command::Setup(options) => print(setup::register(options)?, json),
         Command::InstallBrowser(options) => print(browser_install::install(options).await?, json),
+        Command::Credential(command) => print(credential::run(*command, socket).await?, json),
         Command::Doctor => doctor(socket, json).await,
         Command::EvalDigest { script } => {
             if json {

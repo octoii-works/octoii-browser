@@ -354,15 +354,19 @@ impl ControlClient {
     /// # Errors
     /// Returns an error for denied, disconnected or malformed requests.
     pub async fn request(&self, request: &[u8]) -> Result<Value, BrowserError> {
-        let _: ControlRequest = serde_json::from_slice(request).map_err(|_| BrowserError::Protocol("invalid control request".into()))?;
-        let mut frame = Zeroizing::new(b"{\"type\":\"control\",\"id\":1,\"request\":".to_vec());
-        frame.extend_from_slice(request);
-        frame.push(b'}');
-        if frame.len() > CONTROL_MAX_FRAME {
+        const PREFIX: &[u8] = b"{\"type\":\"control\",\"id\":1,\"request\":";
+        let size = request.len().saturating_add(PREFIX.len() + 1);
+        if size > CONTROL_MAX_FRAME {
             return Err(BrowserError::PayloadTooLarge);
         }
+        let _: ControlRequest = serde_json::from_slice(request).map_err(|_| BrowserError::Protocol("invalid control request".into()))?;
+        let mut frame = Zeroizing::new(Vec::with_capacity(size));
+        frame.extend_from_slice(PREFIX);
+        frame.extend_from_slice(request);
+        frame.push(b'}');
         let mut stream = socket::connect(&self.path).await?;
         write_bytes(&mut stream, &frame).await.map_err(|error| io_error(&error))?;
+        drop(frame);
         read(&mut stream)
             .await?
             .ok_or_else(|| BrowserError::BackendUnavailable("trusted browser control peer closed".into()))

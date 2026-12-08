@@ -92,6 +92,21 @@ target/release/octoii-browser --control-socket /private/path/browser.sock passke
 Host uses Chromium's internal sandbox by default. Set `--chromium-sandbox external` only when the launcher already provides OS isolation. For Chromium derivatives, register the Native Messaging host with `setup --manifest-dir <absolute-dir>`.
 
 
+## Credentials from a trusted shell
+
+Use `credential` while the tab is waiting in a handoff. Pass the tab's JSON handle, the handoff ID, and the authenticated control socket path. Inspect each same-origin step before filling it.
+
+```sh
+octoii-browser credential list --provider 1password --origin https://example.com
+octoii-browser credential inspect --socket "$CONTROL_SOCKET" --handle-json "$HANDLE" --handoff-id "$HANDOFF"
+octoii-browser credential fill --provider 1password --socket "$CONTROL_SOCKET" --handle-json "$HANDLE" \
+  --handoff-id "$HANDOFF" --item-id "$ITEM" --approval-id "$APPROVAL" --submit
+```
+
+Use `--provider command --provider-bin /absolute/path/to/adapter` to connect another vault, such as Bitwarden. The adapter receives one JSON request and returns bounded JSON on stdout. Provider subprocesses run in the trusted CLI process. See [RFC-0004](docs/rfcs/0004-unified-credential-and-autofill-plane.md) for the provider protocol.
+
+`credential submit-autofilled` submits a form after Chromium marks a populated field as autofilled. Passkey registration and assertion use their dedicated trusted control requests.
+
 ## Security boundaries
 
 - **Host** uses a fresh or named isolated profile, private CDP pipes and an authenticated, loopback-only egress proxy. The proxy resolves destinations, rejects special-purpose addresses, and dials only checked socket addresses. Chromium owns HTTP sessions and TLS. Credentials stay out of agent observations and diagnostics.

@@ -3,6 +3,7 @@
 mod a11y;
 mod audit;
 mod cdp_policy;
+pub mod credential;
 mod hooks;
 mod model;
 mod origin;
@@ -15,6 +16,7 @@ use std::{future::Future, pin::Pin};
 pub use a11y::{A11yCandidate, CompactTree, compress_a11y, render_compact};
 pub use audit::*;
 pub use cdp_policy::CdpMethodPolicy;
+pub use credential::*;
 pub use hooks::*;
 pub use model::*;
 pub use origin::{OriginMode, OriginPattern, OriginPolicy};

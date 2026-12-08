@@ -376,3 +376,6 @@ async fn serve_fixture(listener: TcpListener, body: &'static str) {
 
 #[path = "support/external_passkey.rs"]
 mod external_passkey;
+
+#[path = "support/credential_cli.rs"]
+mod credential_cli;
