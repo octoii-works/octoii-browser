@@ -15,8 +15,12 @@ const FILENAME: &str = "dev.octoii.browser.json";
 
 #[derive(Args)]
 pub(crate) struct Setup {
-    #[arg(long, value_enum, default_value_t = Browser::Chrome)]
-    browser: Browser,
+    /// Register in a known browser's directory (defaults to Chrome).
+    #[arg(long, value_enum)]
+    browser: Option<Browser>,
+    /// Register directly in a Native Messaging hosts directory.
+    #[arg(long, conflicts_with = "browser")]
+    manifest_dir: Option<PathBuf>,
     #[arg(long, value_parser = extension_id)]
     extension_id: String,
     #[arg(long)]
@@ -50,7 +54,7 @@ struct Manifest {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct Registration {
-    browser: Browser,
+    browser: Option<Browser>,
     path: PathBuf,
     dry_run: bool,
     manifest: Manifest,
@@ -68,18 +72,9 @@ pub(crate) fn register(options: Setup) -> CliResult<Vec<Registration>> {
     if !is_executable(&binary) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native Messaging binary is not executable").into());
     }
-    let home = home()?;
-    let paths = match options.browser {
-        Browser::All => supported(&home).collect(),
-        browser => vec![(
-            browser,
-            manifest_path(&home, browser).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "selected browser has no Native Messaging path on this OS",
-                )
-            })?,
-        )],
+    let paths = match options.manifest_dir {
+        Some(directory) => vec![(None, directory.join(FILENAME))],
+        None => browser_paths(options.browser.unwrap_or(Browser::Chrome))?,
     };
     let manifest = Manifest {
         name: NAME.into(),
@@ -102,6 +97,21 @@ pub(crate) fn register(options: Setup) -> CliResult<Vec<Registration>> {
             })
         })
         .collect()
+}
+
+fn browser_paths(browser: Browser) -> io::Result<Vec<(Option<Browser>, PathBuf)>> {
+    let home = home()?;
+    match browser {
+        Browser::All => Ok(supported(&home).map(|(browser, path)| (Some(browser), path)).collect()),
+        browser => manifest_path(&home, browser)
+            .map(|path| vec![(Some(browser), path)])
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "selected browser has no Native Messaging path on this OS",
+                )
+            }),
+    }
 }
 
 fn write_manifest(path: &Path, manifest: &Manifest) -> CliResult<()> {

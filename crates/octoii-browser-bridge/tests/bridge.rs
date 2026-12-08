@@ -6,8 +6,8 @@ use std::{
 };
 
 use octoii_browser_bridge::{
-    BRIDGE_MAX_FRAME, BridgeClient, BridgeDaemon, BridgeEvent, BridgeFrame, BridgeMethod, EXTENSION_MAX_FRAME, PROTOCOL_VERSION,
-    read_frame, write_frame,
+    BRIDGE_MAX_FRAME, BridgeClient, BridgeDaemon, BridgeEvent, BridgeFrame, BridgeMethod, CONTROL_MAX_FRAME, EXTENSION_MAX_FRAME,
+    PROTOCOL_VERSION, read_frame, write_frame,
 };
 use octoii_browser_cdp::UploadPolicy;
 use octoii_browser_core::{
@@ -17,7 +17,7 @@ use octoii_browser_core::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    io::{DuplexStream, duplex, split},
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex, split},
     sync::mpsc,
     time::{sleep, timeout},
 };
@@ -127,6 +127,12 @@ async fn privileged_native_handoff_detaches_after_fill_and_streams_only_while_wa
     let before = agent.observe(&handle, ObserveRequest::default()).await.unwrap();
     let content = before.content.unwrap();
     let reference = content.trim_start().strip_prefix('[').unwrap().split_once(']').unwrap().0;
+    let mut subscription = tokio::net::UnixStream::connect(&path).await.unwrap();
+    send_control_request(&mut subscription, json!({"method":"subscribe_audit"})).await;
+    assert_eq!(
+        next_control_frame(&mut subscription).await,
+        json!({"type":"control_reply","id":1,"ok":true,"result":{"subscribed":true}})
+    );
     let waiting = agent
         .request_handoff(
             &handle,
@@ -141,6 +147,10 @@ async fn privileged_native_handoff_detaches_after_fill_and_streams_only_while_wa
     let HandoffState::WaitingForHuman { handoff_id, .. } = waiting else {
         panic!("handoff missing");
     };
+    let handoff_audit = next_control_frame(&mut subscription).await;
+    assert_eq!(handoff_audit["event"], "audit");
+    assert_eq!(handoff_audit["audit"]["action_kind"], "handoff_begin");
+    assert_eq!(handoff_audit["audit"]["handoff_id"], handoff_id);
     assert_eq!(seen.recv().await, Some(-9));
     let secret = "RemoteCanary-9B";
     let fill = json!({"method":"secret_fill","params":{"handle":handle,"handoff_id":handoff_id,
@@ -149,6 +159,10 @@ async fn privileged_native_handoff_detaches_after_fill_and_streams_only_while_wa
     let fill_bytes = serde_json::to_vec(&fill).unwrap();
     let reply = control.request(&fill_bytes).await.unwrap();
     assert_eq!(reply["ok"], true, "{reply}");
+    let fill_audit = next_control_frame(&mut subscription).await;
+    assert_eq!(fill_audit["event"], "audit");
+    assert_eq!(fill_audit["audit"]["action_kind"], "secret_fill");
+    assert!(!fill_audit.to_string().contains(secret));
     assert_eq!(seen.recv().await, Some(9));
     assert_eq!(seen.recv().await, Some(-9));
     assert_eq!(
@@ -160,8 +174,11 @@ async fn privileged_native_handoff_detaches_after_fill_and_streams_only_while_wa
     assert_eq!(control.request(&stopped).await.unwrap()["ok"], true);
     let audit = fs::read_to_string(log).unwrap();
     assert!(!audit.contains(secret));
-    assert!(audit.contains("secret_fill"));
-    assert!(audit.contains(&handoff_id));
+    assert!(
+        audit
+            .lines()
+            .any(|line| serde_json::from_str::<Value>(line).unwrap() == fill_audit["audit"])
+    );
     extension.abort();
     daemon.await.unwrap().unwrap();
 }
@@ -173,35 +190,39 @@ async fn exercise_remote_stream(
     events: &mpsc::Sender<FixtureEvent>,
     agent: &BridgeClient,
 ) {
-    use tokio::io::AsyncWriteExt as _;
     let mut socket = tokio::net::UnixStream::connect(path).await.unwrap();
-    let payload=serde_json::to_vec(&json!({
-        "type":"control","id":1,"request":{"method":"screencast_start","params":{
+    send_control_request(&mut socket, json!({
+        "method":"screencast_start","params":{
             "handle":handle,"handoff_id":handoff_id,"config":{"format":{"format":"png"},"max_width":640,"max_height":480,"every_nth_frame":1}
-        }},
-    })).unwrap();
-    socket
-        .write_all(&u32::try_from(payload.len()).unwrap().to_le_bytes())
-        .await
-        .unwrap();
-    socket.write_all(&payload).await.unwrap();
+        },
+    })).await;
     assert_eq!(next_control_frame(&mut socket).await["ok"], true);
     assert!(matches!(
         agent.act(handle, BrowserAction::Back).await,
         Err(BrowserError::HandoffPending)
     ));
     events.send(FixtureEvent::ScreenFrame).await.unwrap();
-    let image = timeout(Duration::from_secs(2), next_control_frame(&mut socket)).await.unwrap();
+    let image = next_control_frame(&mut socket).await;
     assert_eq!(image["event"], "screencast_frame");
     assert_eq!(image["frame"]["width"], 1);
 }
 
+async fn send_control_request(socket: &mut tokio::net::UnixStream, request: Value) {
+    let payload = serde_json::to_vec(&json!({"type":"control","id":1,"request":request})).unwrap();
+    socket.write_u32_le(u32::try_from(payload.len()).unwrap()).await.unwrap();
+    socket.write_all(&payload).await.unwrap();
+}
+
 async fn next_control_frame(socket: &mut tokio::net::UnixStream) -> Value {
-    use tokio::io::AsyncReadExt as _;
-    let bytes = socket.read_u32_le().await.unwrap() as usize;
-    let mut body = vec![0; bytes];
-    socket.read_exact(&mut body).await.unwrap();
-    serde_json::from_slice(&body).unwrap()
+    timeout(Duration::from_secs(2), async {
+        let bytes = socket.read_u32_le().await.unwrap() as usize;
+        assert!(bytes <= CONTROL_MAX_FRAME);
+        let mut body = vec![0; bytes];
+        socket.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    })
+    .await
+    .unwrap()
 }
 
 async fn wait_ready(client: &BridgeClient) {

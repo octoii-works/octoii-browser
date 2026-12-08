@@ -14,7 +14,7 @@ use super::{
     Arc, AuditSink, BoxFuture, BridgeMethod, BrowserError, BrowserHandle, CdpMethodPolicy, ControlHandler, HandoffState, HashMap, JoinSet,
     Mutex, Ordering, Session, Value, WaitParams, Weak, json,
 };
-use crate::{ControlEvent, ControlOutput, ControlReply, ControlRequest, ControlSubscription};
+use crate::{AuditFanout, ControlEvent, ControlOutput, ControlReply, ControlRequest, ControlSubscription};
 use octoii_browser_cdp::{ApprovalLedger, screencast_arguments};
 
 pub(super) type Changes = broadcast::Sender<ControlEvent>;
@@ -23,7 +23,7 @@ pub(super) struct HandoffBridge {
     approvals: ApprovalLedger,
     screens: Mutex<HashMap<i64, Screen>>,
     changes: Changes,
-    audit: Arc<dyn AuditSink>,
+    audit: AuditFanout,
 }
 
 impl fmt::Debug for HandoffBridge {
@@ -74,20 +74,12 @@ impl Drop for Subscription {
 
 impl ControlSubscription for Subscription {
     fn next(&mut self) -> BoxFuture<'_, Option<ControlEvent>> {
-        Box::pin(async move {
-            loop {
-                match self.receiver.recv().await {
-                    Ok(event) => return Some(event),
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                }
-            }
-        })
+        self.receiver.next()
     }
 }
 
 impl HandoffBridge {
-    pub(super) fn new(audit: Arc<dyn AuditSink>) -> Self {
+    pub(super) fn new(audit: AuditFanout) -> Self {
         Self {
             approvals: ApprovalLedger::default(),
             screens: Mutex::default(),
@@ -206,6 +198,7 @@ impl ControlHandler for RemoteControl {
                         cleanup: None,
                     })));
                 }
+                ControlRequest::SubscribeAudit => return Ok(ControlOutput::Subscribe(session.human.audit.subscribe())),
                 ControlRequest::ResolveHandoff {
                     handle,
                     handoff_id,

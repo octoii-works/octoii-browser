@@ -90,6 +90,12 @@ pub(crate) struct ProxyCredentials {
 }
 
 impl ProxyCredentials {
+    pub(crate) fn redact(&self, text: &str) -> String {
+        text.replace(&self.basic_token, "[REDACTED]")
+            .replace(&self.username, "[REDACTED]")
+            .replace(&self.password, "[REDACTED]")
+    }
+
     fn new(addr: SocketAddr) -> Result<Self, BrowserError> {
         let mut random = [0; 32];
         getrandom::fill(&mut random).map_err(|error| BrowserError::Io(format!("generate egress credentials: {error}")))?;

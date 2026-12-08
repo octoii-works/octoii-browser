@@ -20,7 +20,7 @@ pub use host::quota::{TabQuota, TabSlot};
 pub use host::{HostBackend, HostOptions, webauthn};
 pub use page::{CdpPage, CdpTransport, PageScope};
 pub use privileged::{CONFIRM_FOCUSED, SELECT_FOCUSED, screencast_arguments};
-pub use process::discover_chromium;
+pub use process::{ChromiumSandbox, discover_chromium};
 pub use upload::UploadPolicy;
 
 fn string_field<'a>(value: &'a Value, field: &'static str) -> Result<&'a str, BrowserError> {

@@ -12,7 +12,8 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,7 +21,10 @@ use octoii_browser_core::{BrowserError, ProfileMode};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use crate::HostOptions;
+use crate::{HostOptions, egress::EgressProxy};
+
+mod diagnostics;
+pub(crate) use diagnostics::LaunchDiagnostics;
 
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const CHROMIUM_APPS: &[(&str, &str)] = &[
@@ -240,16 +244,24 @@ fn private_directory(path: &Path) -> bool {
 
 #[derive(Debug)]
 pub(crate) struct ChromiumProcess {
-    child: Child,
-    reaped: bool,
+    diagnostics: Arc<LaunchDiagnostics>,
     profile: ProfileLease,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ChromiumSandbox {
+    /// Use Chromium's own multiprocess sandbox.
+    #[default]
+    Internal,
+    /// Disable Chromium's sandbox when the caller provides an external operating system sandbox.
+    External,
 }
 
 impl ChromiumProcess {
     pub(crate) fn launch(
         binary: &Path,
         options: &HostOptions,
-        proxy: SocketAddr,
+        proxy: &EgressProxy,
     ) -> Result<(Self, tokio::fs::File, tokio::fs::File), BrowserError> {
         options.profile.validate()?;
         let root = match &options.profile {
@@ -264,7 +276,12 @@ impl ChromiumProcess {
             .map_err(|error| BrowserError::BackendUnavailable(format!("could not start isolated Chromium ({})", error.kind())))
     }
 
-    fn spawn(binary: &Path, root: &Path, options: &HostOptions, proxy: SocketAddr) -> io::Result<(Self, tokio::fs::File, tokio::fs::File)> {
+    fn spawn(
+        binary: &Path,
+        root: &Path,
+        options: &HostOptions,
+        proxy: &EgressProxy,
+    ) -> io::Result<(Self, tokio::fs::File, tokio::fs::File)> {
         let profile = ProfileLease::create(root, &options.profile)?;
         let dir = profile.directory.path();
         let (browser_read, host_write) = io::pipe()?;
@@ -280,8 +297,8 @@ impl ChromiumProcess {
             .env("LANG", "en_US.UTF-8")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .args(chromium_args(dir, proxy, options));
+            .stderr(Stdio::piped())
+            .args(chromium_args(dir, proxy.addr(), options));
         // SAFETY: Only async-signal-safe operations run after fork. Sources are distinct
         // CLOEXEC descriptors above 4, so dup2 cannot overwrite either source.
         unsafe {
@@ -293,30 +310,24 @@ impl ChromiumProcess {
             });
         }
         let child = command.spawn()?;
+        let pid = child.id();
         let process = Self {
-            child,
-            reaped: false,
+            diagnostics: Arc::new(LaunchDiagnostics::start(child, proxy.credentials())?),
             profile,
         };
-        process.profile.record_pid(process.child.id())?;
+        process.profile.record_pid(pid)?;
         Ok((
             process,
             tokio::fs::File::from_std(File::from(OwnedFd::from(host_read))),
             tokio::fs::File::from_std(File::from(OwnedFd::from(host_write))),
         ))
     }
-    pub(crate) async fn reap(mut self) {
-        let stop = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < stop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => {
-                    self.reaped = true;
-                    break;
-                }
-                Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
-                Err(_) => break,
-            }
-        }
+    pub(crate) fn diagnostics(&self) -> Arc<LaunchDiagnostics> {
+        self.diagnostics.clone()
+    }
+
+    pub(crate) async fn reap(self) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.diagnostics.wait_for_exit()).await;
     }
 }
 
@@ -347,6 +358,9 @@ fn chromium_args(dir: &Path, proxy: SocketAddr, options: &HostOptions) -> Vec<Os
     .into_iter()
     .map(OsString::from)
     .collect();
+    if options.chromium_sandbox == ChromiumSandbox::External {
+        args.extend(["--no-sandbox".into(), "--disable-gpu".into()]);
+    }
     if cfg!(target_os = "macos") && !options.allow_mac_code_sign_clone {
         args.push(OsString::from("--disable-features=MacAppCodeSignClone"));
     }
@@ -356,14 +370,7 @@ fn chromium_args(dir: &Path, proxy: SocketAddr, options: &HostOptions) -> Vec<Os
 
 impl Drop for ChromiumProcess {
     fn drop(&mut self) {
-        // The group leader has not been reaped, so its ID still belongs to this child.
-        if !self.reaped
-            && let Ok(pid) = i32::try_from(self.child.id())
-        {
-            // SAFETY: setsid created a private process group with this ID.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-        }
-        let _ = self.child.wait();
+        self.diagnostics.stop();
         let _ = self.profile.record.set_len(0);
     }
 }
@@ -451,6 +458,7 @@ mod tests {
         let arguments: Vec<_> = arguments.iter().map(|argument| argument.to_string_lossy()).collect();
         assert!(arguments.iter().any(|arg| arg == "--remote-debugging-pipe"));
         assert!(arguments.iter().any(|arg| arg == &format!("--proxy-server={url}")));
+        assert!(!arguments.iter().any(|arg| matches!(arg.as_ref(), "--no-sandbox" | "--disable-gpu")));
         assert_eq!(
             arguments.iter().any(|arg| arg == "--disable-features=MacAppCodeSignClone"),
             cfg!(target_os = "macos")
@@ -464,6 +472,16 @@ mod tests {
             },
         );
         assert!(!opted_in.iter().any(|arg| arg == "--disable-features=MacAppCodeSignClone"));
+        let external = chromium_args(
+            Path::new("/tmp/octoii-fixture"),
+            proxy.addr(),
+            &HostOptions {
+                chromium_sandbox: ChromiumSandbox::External,
+                ..HostOptions::default()
+            },
+        );
+        assert!(external.iter().any(|arg| arg == "--no-sandbox"));
+        assert!(external.iter().any(|arg| arg == "--disable-gpu"));
         for arg in arguments {
             assert!(!arg.starts_with("--remote-debugging-port"));
             for credential in ["username", "password"] {

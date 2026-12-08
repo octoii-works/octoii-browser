@@ -1,6 +1,6 @@
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 
-use octoii_browser_cdp::{HostBackend, HostOptions, discover_chromium};
+use octoii_browser_cdp::{ChromiumSandbox, HostBackend, HostOptions, discover_chromium};
 use octoii_browser_core::{
     BrowserAction, BrowserBackend, BrowserError, BrowserLocation, MouseButton, ObserveRequest, OpenRequest, OriginPolicy,
     ScreenshotRequest, eval_digest,
@@ -10,6 +10,39 @@ use tokio::{
     net::TcpListener,
     time::timeout,
 };
+
+#[tokio::test]
+async fn real_chromium_external_sandbox_round_trip() {
+    let Some(binary) = discover_chromium() else {
+        eprintln!("SKIP real Chromium integration: no browser executable found");
+        return;
+    };
+    let host = HostBackend::with_binary(
+        &binary,
+        OriginPolicy {
+            allow_about_blank: true,
+            ..OriginPolicy::default()
+        },
+        HostOptions {
+            chromium_sandbox: ChromiumSandbox::External,
+            ..HostOptions::default()
+        },
+    )
+    .unwrap();
+    let tab = host
+        .open(OpenRequest {
+            url: "about:blank".into(),
+            location: BrowserLocation::Host,
+            viewport: None,
+            label: None,
+            idle_ttl_secs: None,
+            owner_session: None,
+        })
+        .await
+        .unwrap();
+    host.close(&tab).await.unwrap();
+    host.shutdown().await;
+}
 
 #[tokio::test]
 async fn real_chromium_round_trip() {

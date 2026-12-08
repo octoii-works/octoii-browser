@@ -33,7 +33,7 @@ async fn inherited_control_and_stdio_share_host_and_control_eof_cleans_up() {
     let browser = discover_chromium();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_fixture(listener));
+    let server = tokio::spawn(serve_fixture(listener, "fixture"));
     let paths = Paths::new(root.path());
     let mut command = paths.command(browser.as_deref().unwrap_or_else(|| Path::new("/usr/bin/true")));
     command
@@ -357,7 +357,7 @@ fn assert_no_socket(root: &Path) {
     }
 }
 
-async fn serve_fixture(listener: TcpListener) {
+async fn serve_fixture(listener: TcpListener, body: &'static str) {
     while let Ok((mut stream, _)) = listener.accept().await {
         tokio::spawn(async move {
             let mut head = Vec::new();
@@ -365,9 +365,14 @@ async fn serve_fixture(listener: TcpListener) {
                 let Ok(byte) = stream.read_u8().await else { return };
                 head.push(byte);
             }
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture")
-                .await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
         });
     }
 }
+
+#[path = "support/external_passkey.rs"]
+mod external_passkey;

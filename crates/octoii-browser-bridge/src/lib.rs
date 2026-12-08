@@ -1,5 +1,6 @@
 //! Native Messaging and same-user Unix-socket transport for explicitly leased Chromium tabs.
 
+mod audit_fanout;
 mod audit_log;
 mod client;
 mod control;
@@ -10,6 +11,7 @@ mod lease;
 mod protocol;
 mod socket;
 
+pub use audit_fanout::AuditFanout;
 pub use audit_log::JsonlAuditSink;
 pub use client::BridgeClient;
 pub use control::{CONTROL_MAX_FRAME, ControlClient, ControlServer};

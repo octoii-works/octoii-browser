@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use octoii_browser_core::{AuditOutcome, BrowserError};
+use octoii_browser_core::{AuditOutcome, BrowserError, ExternalPasskeyMaterial, PasskeyRecordMeta};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
@@ -28,7 +28,7 @@ pub const CONTROL_MAX_FRAME: usize = 4 * 1024 * 1024;
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SocketRequest {
     Request { id: u64, method: BridgeMethod, params: Value },
-    Control { id: u64, request: ControlRequest },
+    Control { id: u64, request: Box<ControlRequest> },
 }
 
 const CONNECTION_LIMIT: usize = 128;
@@ -114,11 +114,13 @@ pub(crate) async fn serve_connection(
     let (mut reader, mut writer) = stream.split();
     let (reliable, replies) = mpsc::channel(REQUEST_LIMIT);
     let (frames, screencast) = mpsc::channel(1);
-    let outgoing = Outgoing { reliable, frames };
+    // Only the subscription waits for this queue. The audit producer keeps publishing into its broadcast ring.
+    let (audit, audit_events) = mpsc::channel(1);
+    let outgoing = Outgoing { reliable, frames, audit };
     let mut tasks = JoinSet::new();
     let result = tokio::select! {
         result = receive_requests(&mut reader, first, backend, outgoing, &mut tasks) => result,
-        result = send_frames(&mut writer, replies, screencast) => result,
+        result = send_frames(&mut writer, replies, screencast, audit_events) => result,
     };
     tasks.shutdown().await;
     result
@@ -128,10 +130,12 @@ pub(crate) async fn serve_connection(
 struct Outgoing {
     reliable: mpsc::Sender<ReplyFrame>,
     frames: mpsc::Sender<ControlEvent>,
+    audit: mpsc::Sender<ControlEvent>,
 }
 
 enum ReplyFrame {
     Reply { id: u64, value: Value },
+    RegisteredPasskey { id: u64, material: ExternalPasskeyMaterial },
     Event(ControlEvent),
 }
 
@@ -148,7 +152,7 @@ async fn receive_requests(
         let (id, request) = match first.take() {
             Some(first) => first,
             None => match read(reader).await? {
-                Some(SocketRequest::Control { id, request }) => (id, request),
+                Some(SocketRequest::Control { id, request }) => (id, *request),
                 Some(SocketRequest::Request { .. }) => return Err(BrowserError::Protocol("expected a control request".into())),
                 None => return Ok(()),
             },
@@ -192,6 +196,10 @@ impl Outgoing {
     ) -> Option<(Box<dyn ControlSubscription>, OwnedSemaphorePermit)> {
         let (value, subscription) = match result {
             Ok(ControlOutput::Reply(value)) => (ok_reply(id, value), None),
+            Ok(ControlOutput::RegisteredPasskey(material)) => {
+                let _ = self.reliable.send(ReplyFrame::RegisteredPasskey { id, material }).await;
+                return None;
+            }
             Err(error) => (error_reply(id, &error), None),
             Ok(ControlOutput::Subscribe(subscription)) => match subscriptions.try_acquire_owned() {
                 Ok(slot) => (ok_reply(id, json!({"subscribed":true})), Some((subscription, slot))),
@@ -203,13 +211,13 @@ impl Outgoing {
     }
 
     async fn event(&self, event: ControlEvent) -> Result<(), ()> {
-        if matches!(event, ControlEvent::ScreencastFrame { .. }) {
-            match self.frames.try_send(event) {
+        match event {
+            ControlEvent::ScreencastFrame { .. } => match self.frames.try_send(event) {
                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
                 Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
-            }
-        } else {
-            self.reliable.send(ReplyFrame::Event(event)).await.map_err(|_| ())
+            },
+            ControlEvent::Audit { .. } => self.audit.send(event).await.map_err(|_| ()),
+            ControlEvent::HandoffStateChanged { .. } => self.reliable.send(ReplyFrame::Event(event)).await.map_err(|_| ()),
         }
     }
 }
@@ -218,20 +226,26 @@ async fn send_frames(
     writer: &mut (impl AsyncWrite + Unpin),
     mut replies: mpsc::Receiver<ReplyFrame>,
     mut frames: mpsc::Receiver<ControlEvent>,
+    mut audit: mpsc::Receiver<ControlEvent>,
 ) -> Result<(), BrowserError> {
     loop {
         let encoded = tokio::select! {
             biased;
             Some(reply) = replies.recv() => match reply {
                 ReplyFrame::Reply { id, value } => match encode(&value) {
-                    Err(BrowserError::PayloadTooLarge) => encode(&error_reply(id, &BrowserError::PayloadTooLarge))?,
-                    result => result?,
+                    Err(BrowserError::PayloadTooLarge) => Zeroizing::new(encode(&error_reply(id, &BrowserError::PayloadTooLarge))?),
+                    result => Zeroizing::new(result?),
                 },
-                ReplyFrame::Event(event) => encode(&event)?,
+                ReplyFrame::RegisteredPasskey { id, material } => encode_registered_passkey(id, &material)?,
+                ReplyFrame::Event(event) => Zeroizing::new(encode(&event)?),
             },
             Some(frame) = frames.recv() => match encode(&frame) {
                 Err(BrowserError::PayloadTooLarge) => continue,
-                result => result?,
+                result => Zeroizing::new(result?),
+            },
+            Some(event) = audit.recv() => match encode(&event) {
+                Err(BrowserError::PayloadTooLarge) => continue,
+                result => Zeroizing::new(result?),
             },
             else => return Ok(()),
         };
@@ -241,6 +255,37 @@ async fn send_frames(
             Err(error) => return Err(io_error(&error)),
         }
     }
+}
+
+fn encode_registered_passkey(id: u64, material: &ExternalPasskeyMaterial) -> Result<Zeroizing<Vec<u8>>, BrowserError> {
+    #[derive(Serialize)]
+    struct Registration<'a> {
+        meta: &'a PasskeyRecordMeta,
+        private_key_pkcs8_b64: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Reply<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        id: u64,
+        ok: bool,
+        result: Registration<'a>,
+    }
+    let reply = Reply {
+        kind: "control_reply",
+        id,
+        ok: true,
+        result: Registration {
+            meta: &material.meta,
+            private_key_pkcs8_b64: material.private_key_pkcs8_b64.expose_secret(),
+        },
+    };
+    let mut bytes = Zeroizing::new(Vec::with_capacity(16 * 1024));
+    serde_json::to_writer(&mut *bytes, &reply).map_err(|_| BrowserError::Protocol("could not encode passkey reply".into()))?;
+    if bytes.len() > CONTROL_MAX_FRAME {
+        return Err(BrowserError::PayloadTooLarge);
+    }
+    Ok(bytes)
 }
 
 fn ok_reply(id: u64, value: Value) -> Value {
@@ -344,13 +389,18 @@ mod tests {
     };
 
     use super::*;
-    use octoii_browser_core::{BoxFuture, BrowserHandle, BrowserLocation, HandoffState, ScreenshotArtifact, ScreenshotFormat};
+    use crate::AuditFanout;
+    use octoii_browser_core::{
+        AuditActionKind, AuditEvent, AuditOrigin, AuditSink, BoxFuture, BrowserHandle, BrowserLocation, HandoffState, ScreenshotArtifact,
+        ScreenshotFormat,
+    };
     use tokio::sync::{broadcast, oneshot};
     use tokio::time::timeout;
 
     struct Fixture {
         handoffs: broadcast::Sender<ControlEvent>,
         frames: broadcast::Sender<ControlEvent>,
+        audit: AuditFanout,
         operations: mpsc::UnboundedSender<&'static str>,
         shutdown: AtomicBool,
     }
@@ -362,6 +412,7 @@ mod tests {
                 Arc::new(Self {
                     handoffs: broadcast::channel(4).0,
                     frames: broadcast::channel(4).0,
+                    audit: AuditFanout::default(),
                     operations,
                     shutdown: AtomicBool::new(false),
                 }),
@@ -370,27 +421,12 @@ mod tests {
         }
     }
 
-    struct Changes(broadcast::Receiver<ControlEvent>);
-
-    impl ControlSubscription for Changes {
-        fn next(&mut self) -> BoxFuture<'_, Option<ControlEvent>> {
-            Box::pin(async move {
-                loop {
-                    match self.0.recv().await {
-                        Ok(value) => return Some(value),
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => return None,
-                    }
-                }
-            })
-        }
-    }
-
     impl ControlHandler for Fixture {
         fn execute(&self, request: ControlRequest) -> BoxFuture<'_, ControlReply> {
             Box::pin(async move {
                 match request {
-                    ControlRequest::SubscribeHandoffs => Ok(ControlOutput::Subscribe(Box::new(Changes(self.handoffs.subscribe())))),
+                    ControlRequest::SubscribeHandoffs => Ok(ControlOutput::Subscribe(Box::new(self.handoffs.subscribe()))),
+                    ControlRequest::SubscribeAudit => Ok(ControlOutput::Subscribe(self.audit.subscribe())),
                     ControlRequest::CloseSessionTabs { owner_session } => {
                         let _ = self.operations.send("close");
                         Ok(ControlOutput::Reply(json!({"closed":usize::from(owner_session=="job")})))
@@ -404,7 +440,7 @@ mod tests {
                             .unwrap();
                         Ok(ControlOutput::Reply(json!({"resolved":true})))
                     }
-                    ControlRequest::ScreencastStart { .. } => Ok(ControlOutput::Subscribe(Box::new(Changes(self.frames.subscribe())))),
+                    ControlRequest::ScreencastStart { .. } => Ok(ControlOutput::Subscribe(Box::new(self.frames.subscribe()))),
                     ControlRequest::ScreencastInput { .. } => {
                         let _ = self.operations.send("input");
                         Ok(ControlOutput::Reply(Value::Null))
@@ -445,6 +481,44 @@ mod tests {
 
     async fn receive(stream: &mut UnixStream) -> Value {
         timeout(Duration::from_secs(5), read(stream)).await.unwrap().unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn inherited_stream_delivers_metadata_and_skips_oversized_audit_events() {
+        let (client, server) = StdStream::pair().unwrap();
+        let server = ControlServer::from_fd(server.into()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let mut client = UnixStream::from_std(client).unwrap();
+        let (backend, _) = Fixture::new();
+        let serving = tokio::spawn(server.serve(backend.clone(), std::future::pending::<()>()));
+        send(&mut client, 1, json!({"method":"subscribe_audit"})).await;
+        assert_eq!(receive(&mut client).await, ok_reply(1, json!({"subscribed":true})));
+
+        let event = AuditEvent {
+            timestamp_ms: 1,
+            location: BrowserLocation::Host,
+            owner_session: None,
+            handle_id: Some("fixture".into()),
+            idempotency_key: None,
+            handoff_id: None,
+            origin: AuditOrigin::from_url("https://alice:canary@example.test/private?token=canary"),
+            action_kind: AuditActionKind::Open,
+            outcome: AuditOutcome::from(&BrowserError::PolicyDenied("canary".into())),
+            approval_source: None,
+            artifact_blake3: None,
+        };
+        backend.audit.record(AuditEvent {
+            idempotency_key: Some("x".repeat(CONTROL_MAX_FRAME)),
+            ..event.clone()
+        });
+        backend.audit.record(event.clone());
+        let frame = receive(&mut client).await;
+        assert_eq!(frame, json!({"event":"audit","audit":event}));
+        assert_eq!(frame["audit"]["origin"], "https://example.test");
+        assert!(!frame.to_string().contains("canary"));
+
+        drop(client);
+        assert_eq!(timeout(Duration::from_secs(5), serving).await.unwrap().unwrap().unwrap(), None);
     }
 
     #[tokio::test]

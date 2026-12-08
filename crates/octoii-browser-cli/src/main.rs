@@ -20,11 +20,11 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use octoii_browser_bridge::{BridgeClient, BridgeDaemon, ControlServer, JsonlAuditSink, socket_path};
-use octoii_browser_cdp::{HostBackend, HostOptions, UploadPolicy, discover_chromium};
+use octoii_browser_bridge::{AuditFanout, BridgeClient, BridgeDaemon, ControlServer, JsonlAuditSink, socket_path};
+use octoii_browser_cdp::{ChromiumSandbox, HostBackend, HostOptions, UploadPolicy, discover_chromium};
 use octoii_browser_core::{
-    BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, NoopAuditSink,
-    ObserveRequest, OpenRequest, OriginMode, OriginPattern, OriginPolicy, ProfileMode, Viewport, eval_digest,
+    AuditSink, BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, ObserveRequest,
+    OpenRequest, OriginMode, OriginPattern, OriginPolicy, PasskeyVaultMode, ProfileMode, Viewport, eval_digest,
 };
 use octoii_browser_mcp::{McpOptions, McpServer, ScreenshotPolicy};
 use serde::Serialize;
@@ -55,6 +55,12 @@ enum Command {
         /// Inherit a connected same-UID Unix stream for Host control.
         #[arg(long, conflicts_with = "control_socket")]
         control_fd: Option<RawFd>,
+        /// Host passkey provider: platform, external, or none.
+        #[arg(long, value_parser = passkey_vault_mode)]
+        passkey_vault: Option<PasskeyVaultMode>,
+        /// Host Chromium isolation: internal (default) or an operator-owned external sandbox.
+        #[arg(long, value_parser = chromium_sandbox_mode)]
+        chromium_sandbox: Option<ChromiumSandbox>,
         /// Reuse a named isolated Host profile.
         #[arg(long)]
         profile: Option<String>,
@@ -194,23 +200,43 @@ struct McpArgs {
 }
 
 impl McpArgs {
-    fn resolve(self) -> CliResult<McpOptions> {
-        let audit_sink: Arc<dyn octoii_browser_core::AuditSink> = match self.audit_log {
-            Some(path) => Arc::new(JsonlAuditSink::open(path)?),
-            None => Arc::new(NoopAuditSink),
-        };
+    fn resolve(self) -> CliResult<(McpOptions, Arc<AuditFanout>)> {
+        let file = self
+            .audit_log
+            .map(JsonlAuditSink::open)
+            .transpose()?
+            .map(|sink| Arc::new(sink) as Arc<dyn AuditSink>);
+        let audit = Arc::new(AuditFanout::new(file));
         let screenshot_policy = self.screenshot_policy.map(|policy| match policy {
             ScreenshotStorage::FileOnly => ScreenshotPolicy::FileOnly,
             ScreenshotStorage::PreferFile => ScreenshotPolicy::PreferFile,
         });
-        Ok(McpOptions {
+        let options = McpOptions {
             artifact_dir: self.artifact_dir,
             screenshot_policy,
             max_response_bytes: self.max_response_bytes,
             owner_session: self.owner_session,
             idempotency_store: self.idempotency_store,
-            audit_sink,
-        })
+            audit_sink: audit.clone(),
+        };
+        Ok((options, audit))
+    }
+}
+
+fn passkey_vault_mode(value: &str) -> Result<PasskeyVaultMode, &'static str> {
+    match value {
+        "platform" => Ok(PasskeyVaultMode::Platform),
+        "external" => Ok(PasskeyVaultMode::External),
+        "none" => Ok(PasskeyVaultMode::None),
+        _ => Err("expected platform, external, or none"),
+    }
+}
+
+fn chromium_sandbox_mode(value: &str) -> Result<ChromiumSandbox, &'static str> {
+    match value {
+        "internal" => Ok(ChromiumSandbox::Internal),
+        "external" => Ok(ChromiumSandbox::External),
+        _ => Err("expected internal or external"),
     }
 }
 
@@ -346,6 +372,8 @@ async fn run_command(cli: Cli, inherited: Option<OwnedFd>) -> CliResult<()> {
     match command {
         Command::Mcp {
             backend,
+            passkey_vault,
+            chromium_sandbox,
             profile,
             approved_eval_digests,
             approved_eval_files,
@@ -374,7 +402,12 @@ async fn run_command(cli: Cli, inherited: Option<OwnedFd>) -> CliResult<()> {
                 uploads,
                 ..HostOptions::default()
             };
-            mcp(socket, control, backend, policy, options, rpc.resolve()?).await
+            let host = HostConfig {
+                options,
+                passkey_vault,
+                chromium_sandbox,
+            };
+            mcp(socket, control, backend, policy, host, rpc).await
         }
         Command::NativeHost {
             policy,
@@ -422,20 +455,33 @@ enum McpControl {
     Inherited(ControlServer),
 }
 
+struct HostConfig {
+    options: HostOptions,
+    passkey_vault: Option<PasskeyVaultMode>,
+    chromium_sandbox: Option<ChromiumSandbox>,
+}
+
 async fn mcp(
     socket: Option<PathBuf>,
     control: Option<McpControl>,
     backend: Backend,
     policy: OriginPolicy,
-    options: HostOptions,
-    rpc: McpOptions,
+    host: HostConfig,
+    rpc: McpArgs,
 ) -> CliResult<()> {
+    let HostConfig {
+        mut options,
+        passkey_vault,
+        chromium_sandbox,
+    } = host;
     let host_settings = options.profile != ProfileMode::Ephemeral
         || !options.approved_eval_digests.is_empty()
         || options.uploads.is_enabled()
         || options.download_directory.is_some()
         || options.max_tabs_per_session != HostOptions::default().max_tabs_per_session
         || options.allow_mac_code_sign_clone
+        || passkey_vault.is_some()
+        || chromium_sandbox.is_some()
         || matches!(control, Some(McpControl::Inherited(_)))
         || policy.mode != OriginMode::AllowlistOnly
         || !policy.allowed_origins.is_empty()
@@ -444,9 +490,10 @@ async fn mcp(
     let user = match backend {
         Backend::User => {
             if host_settings {
-                return Err(
-                    BrowserError::PolicyDenied("configure UserBrowser origin and upload policies on the native host".into()).into(),
-                );
+                return Err(BrowserError::PolicyDenied(
+                    "Host settings require the Host backend. Configure UserBrowser policies on the native host".into(),
+                )
+                .into());
             }
             Some(BridgeClient::new(socket_path(socket)?))
         }
@@ -459,6 +506,7 @@ async fn mcp(
         }
         Backend::Host | Backend::Auto => None,
     };
+    let (rpc, audit) = rpc.resolve()?;
     if let Some(client) = user {
         if matches!(&control, Some(McpControl::Path(path)) if path != client.path()) {
             return Err(BrowserError::PolicyDenied("use the UserBrowser native host socket for trusted control".into()).into());
@@ -467,14 +515,21 @@ async fn mcp(
             .serve(tokio::io::stdin(), tokio::io::stdout())
             .await?;
     } else {
+        options.chromium_sandbox = chromium_sandbox.unwrap_or_default();
         let host = Arc::new(HostBackend::new(policy, options)?.with_audit_sink(rpc.audit_sink.clone()));
         let protocol = McpServer::new(host.clone(), rpc)?;
-        serve_host(protocol, host, control).await?;
+        serve_host(protocol, host, control, passkey_vault.unwrap_or_default(), audit).await?;
     }
     Ok(())
 }
 
-async fn serve_host(protocol: McpServer, host: Arc<HostBackend>, control: Option<McpControl>) -> CliResult<()> {
+async fn serve_host(
+    protocol: McpServer,
+    host: Arc<HostBackend>,
+    control: Option<McpControl>,
+    passkey_vault: PasskeyVaultMode,
+    audit: Arc<AuditFanout>,
+) -> CliResult<()> {
     let (stdin, eof) = trusted::ObservedStdin::new();
     let (server, eof) = match control {
         Some(McpControl::Inherited(server)) => (Some(server), Some(eof)),
@@ -498,7 +553,7 @@ async fn serve_host(protocol: McpServer, host: Arc<HostBackend>, control: Option
     };
     if let Some(server) = server {
         server
-            .serve(Arc::new(trusted::HostControl::new(host)), run_mcp)
+            .serve(Arc::new(trusted::HostControl::new(host, passkey_vault, audit)), run_mcp)
             .await?
             .transpose()?;
     } else {

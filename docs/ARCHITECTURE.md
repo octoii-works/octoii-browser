@@ -42,8 +42,17 @@ Each connection accepts multiple in-flight requests. Requests and replies are co
 
 A handoff suspends agent actions and metadata reads are limited to its state. The UserBrowser extension detaches by default. A remote action temporarily attaches on the granted origin using a distinct allowlist. The screencast stream retains at most four pending frames per receiver. Release stops streaming and, in UserBrowser, detaches the remote debugger. Secret input is zeroizing and outside agent RPC. Browser output is filtered against bounded secret fingerprints, and Agent screenshots are withheld on a document that received trusted secret input.
 
-Host uses Chrome’s virtual authenticator only for credentials deliberately registered for the agent. The key material is stored in macOS Keychain through the vault abstraction. The first assertion triggers immediate removal and the vault stores the advanced counter. Approval replay is rejected within the daemon. Chrome does not guarantee an atomic cap of one signature before removal. Vault metadata, audit events, and control replies do not include private keys.
+Host uses Chrome's virtual authenticator for credentials deliberately registered for the agent. The platform provider persists key material in macOS Keychain. The external provider returns a newly registered key once to the authenticated control peer, which stores it and supplies it on each approved assertion. Host checks the credential ID and exact relying party, consumes the approval once and removes the authenticator after the first assertion event. The external peer persists the returned signing counter. Chrome provides no atomic signing limit before removal. Audit events carry a credential ID digest.
 
-Durable idempotency receipts for MCP mutations are written before replies. JSONL audits use owner-only files, bounded rotation, and metadata fields to correlate effects and handoffs.
+Durable idempotency receipts for MCP mutations are written before replies. JSONL audits use owner-only files, bounded rotation, and metadata fields to correlate effects and handoffs. `SubscribeAudit` streams the same metadata over trusted control and skips old events when its 256-event buffer overruns.
+
+## Outer sandbox baseline
+
+The launcher can put Host in a private scratch directory with an inherited control fd and explicit paths for `TMPDIR`, artifacts, downloads, idempotency and optional audit logs. Select `--passkey-vault external` or `none` to avoid the platform credential service. Use an isolated temporary profile and grant read and execute access to Chromium and its required system libraries. Chromium receives the isolated profile as its home directory. Host captures a bounded stderr tail for startup and pipe failures, sanitizes it, and reports the exit code or signal when available.
+
+- **macOS Seatbelt** needs process creation, same-sandbox signals, the required system services and shared memory, and network access for the authenticated loopback proxy and its allowed destinations. Some full Chrome builds also need their own ProcessSingleton Unix socket under the macOS per-user temporary directory. Limit that allowance to the selected build's socket location.
+- **Linux Landlock and seccomp** can limit filesystem writes to scratch and deny creation of pathname sockets and pathname permission changes. Keep socketpair and process IPC required by the selected Chromium build, fd-based permission changes, and the TCP calls required by the loopback proxy and its approved connections.
+
+Select `--chromium-sandbox external` only when the launcher supplies the outer isolation. The default uses Chromium's multiprocess sandbox.
 
 See the [README](../README.md) for commands and [RFC-0002](rfcs/0002-agent-os-interop.md) for the interop and handoff contracts.

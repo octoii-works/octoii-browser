@@ -63,7 +63,7 @@ Use `--owner-session <id>` to bind an MCP server to one agent session. Tabs and 
 
 `--max-response-bytes` caps MCP response lines at 128 KiB or a lower configured budget. With `--artifact-dir <dir>`, screenshots default to private content-addressed files. Explicit inline requests require `--screenshot-policy prefer-file` when an artifact directory is configured.
 
-Use `idempotency_key` with `browser.open` and `browser.act` to coalesce retries. `--idempotency-store <path>` persists eligible receipts before replying. `--audit-log <path>` enables a private rotating JSONL log.
+Use `idempotency_key` with `browser.open` and `browser.act` to coalesce retries. `--idempotency-store <path>` persists eligible receipts before replying. A trusted control peer can use `subscribe_audit` for live audit metadata. `--audit-log <path>` can also write that metadata to a private rotating JSONL log.
 
 ## Trusted remote handoff and passkeys
 
@@ -79,7 +79,9 @@ target/release/octoii-browser --control-socket /private/path/browser.sock passke
 target/release/octoii-browser --control-socket /private/path/browser.sock passkey revoke CREDENTIAL_ID
 ```
 
-`handoff secret-fill` reads a trusted JSON request from stdin. On macOS, passkey management uses Keychain for credentials registered specifically for the agent. Approvals are single-use within the daemon. Host removes the virtual authenticator on the first assertion event. Chromium supplies no atomic signing-count limit during that approval window.
+`handoff secret-fill` reads a trusted JSON request from stdin. Host defaults to `--passkey-vault platform` on macOS and `none` elsewhere. With `--passkey-vault external`, the trusted control peer saves the private key returned by registration and supplies it alongside metadata on each approved assertion. The peer persists the updated signing count from the reply. Approvals are single-use within the daemon. Host removes the virtual authenticator on the first assertion event. Chromium supplies no atomic signing-count limit during that approval window.
+
+Host uses Chromium's internal sandbox by default. Set `--chromium-sandbox external` only when the launcher already provides OS isolation. For Chromium derivatives, register the Native Messaging host with `setup --manifest-dir <absolute-dir>`.
 
 
 ## Security boundaries

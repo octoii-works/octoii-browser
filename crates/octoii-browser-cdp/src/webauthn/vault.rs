@@ -78,7 +78,7 @@ impl PasskeyVault for MemoryPasskeyVault {
     }
 }
 
-fn update_count(meta: &mut PasskeyRecordMeta, count: u32) -> Result<(), BrowserError> {
+pub(super) fn update_count(meta: &mut PasskeyRecordMeta, count: u32) -> Result<(), BrowserError> {
     if count <= meta.sign_count {
         return Err(BrowserError::PolicyDenied("passkey signing counter did not advance".into()));
     }

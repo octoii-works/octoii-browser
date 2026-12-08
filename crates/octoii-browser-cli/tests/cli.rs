@@ -22,6 +22,13 @@ fn dry_run_then_register_native_messaging_manifest() {
     };
     let preview = command().arg("--dry-run").output().unwrap();
     assert!(preview.status.success());
+    let default = Command::new(CLI)
+        .env("HOME", home.path())
+        .args(["setup", "--extension-id", ID, "--json", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(default.status.success());
+    assert_eq!(default.stdout, preview.stdout);
     let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
     let path = std::path::Path::new(preview[0]["path"].as_str().unwrap());
     assert!(path.starts_with(home.path()));
@@ -32,6 +39,40 @@ fn dry_run_then_register_native_messaging_manifest() {
     assert_eq!(manifest["type"], "stdio");
     assert_eq!(manifest["allowed_origins"], json!([format!("chrome-extension://{ID}/")]));
     assert!(std::path::Path::new(manifest["path"].as_str().unwrap()).is_absolute());
+}
+
+#[test]
+fn setup_registers_in_the_explicit_manifest_directory_without_home() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("Custom Browser").join("NativeMessagingHosts");
+    let path = directory.join("dev.octoii.browser.json");
+    let command = || {
+        let mut cli = Command::new(CLI);
+        cli.env_remove("HOME")
+            .args(["setup", "--extension-id", ID, "--json", "--manifest-dir"])
+            .arg(&directory);
+        cli
+    };
+    let preview = command().arg("--dry-run").output().unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview[0]["path"], json!(path));
+    assert_eq!(preview[0]["dry_run"], true);
+    assert!(!directory.exists());
+
+    let conflict = command().args(["--browser", "chrome"]).output().unwrap();
+    assert!(!conflict.status.success());
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    assert!(error.contains("--manifest-dir") && error.contains("--browser"), "{error}");
+    assert!(!directory.exists());
+
+    let result = command().output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result[0]["path"], json!(path));
+    let manifest: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(manifest, preview[0]["manifest"]);
+    assert_eq!(manifest["allowed_origins"], json!([format!("chrome-extension://{ID}/")]));
 }
 
 #[test]

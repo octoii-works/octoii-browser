@@ -6,9 +6,11 @@ use std::{
     task::{Context, Poll},
 };
 
-use octoii_browser_bridge::{ControlEvent, ControlHandler, ControlOutput, ControlReply, ControlRequest, ControlSubscription};
+use octoii_browser_bridge::{AuditFanout, ControlEvent, ControlHandler, ControlOutput, ControlReply, ControlRequest, ControlSubscription};
 use octoii_browser_cdp::{HostBackend, webauthn::PasskeyVault};
-use octoii_browser_core::{BoxFuture, BrowserError, BrowserHandle, HandoffState, ScreenshotArtifact};
+use octoii_browser_core::{
+    BoxFuture, BrowserError, BrowserHandle, ExternalPasskeyMaterial, HandoffState, PasskeyApproval, PasskeyVaultMode, ScreenshotArtifact,
+};
 use serde_json::json;
 use tokio::{
     io::{AsyncRead, ReadBuf, Stdin},
@@ -49,53 +51,85 @@ impl AsyncRead for ObservedStdin {
 }
 
 pub(crate) struct HostControl {
-    pub(crate) host: Arc<HostBackend>,
-    pub(crate) vault: Box<dyn PasskeyVault>,
+    host: Arc<HostBackend>,
+    audit: Arc<AuditFanout>,
+    passkeys: Passkeys,
+}
+
+enum Passkeys {
+    Platform(Option<Box<dyn PasskeyVault>>),
+    External,
+    Disabled,
+}
+
+impl Passkeys {
+    fn new(mode: PasskeyVaultMode) -> Self {
+        match mode {
+            PasskeyVaultMode::Platform => {
+                #[cfg(target_os = "macos")]
+                let vault = Some(Box::new(octoii_browser_cdp::webauthn::KeychainPasskeyVault::default()) as Box<dyn PasskeyVault>);
+                #[cfg(not(target_os = "macos"))]
+                let vault = None;
+                Self::Platform(vault)
+            }
+            PasskeyVaultMode::External => Self::External,
+            PasskeyVaultMode::None => Self::Disabled,
+        }
+    }
+
+    fn vault(&self) -> Result<&dyn PasskeyVault, BrowserError> {
+        match self {
+            Self::Platform(Some(vault)) => Ok(vault.as_ref()),
+            Self::External => Err(BrowserError::PolicyDenied("the external provider manages its own passkeys".into())),
+            Self::Platform(None) | Self::Disabled => {
+                Err(BrowserError::BackendUnavailable("no platform passkey vault is configured".into()))
+            }
+        }
+    }
 }
 
 impl HostControl {
-    #[cfg(target_os = "macos")]
-    pub(crate) fn new(host: Arc<HostBackend>) -> Self {
+    pub(crate) fn new(host: Arc<HostBackend>, mode: PasskeyVaultMode, audit: Arc<AuditFanout>) -> Self {
         Self {
             host,
-            vault: Box::new(octoii_browser_cdp::webauthn::KeychainPasskeyVault::default()),
+            audit,
+            passkeys: Passkeys::new(mode),
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn new(host: Arc<HostBackend>) -> Self {
-        Self {
-            host,
-            vault: Box::new(UnavailableVault),
+    async fn register_passkey(&self, handle: &BrowserHandle, approval: PasskeyApproval, label: &str, trigger: &str) -> ControlReply {
+        if matches!(self.passkeys, Passkeys::External) {
+            let material = self.host.register_external_passkey(handle, approval, label, trigger).await?;
+            Ok(ControlOutput::RegisteredPasskey(material))
+        } else {
+            let meta = self
+                .host
+                .register_agent_passkey(self.passkeys.vault()?, handle, approval, label, trigger)
+                .await?;
+            Ok(ControlOutput::Reply(json!(meta)))
         }
     }
-}
 
-#[cfg(not(target_os = "macos"))]
-struct UnavailableVault;
-
-#[cfg(not(target_os = "macos"))]
-impl PasskeyVault for UnavailableVault {
-    fn store_key(&self, _: octoii_browser_core::PasskeyRecordMeta, _: zeroize::Zeroizing<Vec<u8>>) -> Result<(), BrowserError> {
-        Err(missing_vault())
+    async fn assert_passkey(
+        &self,
+        handle: &BrowserHandle,
+        approval: Option<PasskeyApproval>,
+        trigger: &str,
+        credential: Option<ExternalPasskeyMaterial>,
+    ) -> ControlReply {
+        let meta = if matches!(self.passkeys, Passkeys::External) {
+            let material = credential.ok_or_else(|| BrowserError::PolicyDenied("external passkey material is required".into()))?;
+            self.host.assert_external_passkey(material, handle, approval, trigger).await?
+        } else {
+            if matches!(self.passkeys, Passkeys::Platform(_)) && credential.is_some() {
+                return Err(BrowserError::PolicyDenied("platform passkey mode rejects external material".into()));
+            }
+            self.host
+                .assert_agent_passkey(self.passkeys.vault()?, handle, approval, trigger)
+                .await?
+        };
+        Ok(ControlOutput::Reply(json!(meta)))
     }
-    fn load_key(&self, _: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, BrowserError> {
-        Err(missing_vault())
-    }
-    fn increment_sign_count(&self, _: &str, _: u32) -> Result<(), BrowserError> {
-        Err(missing_vault())
-    }
-    fn list_meta(&self) -> Result<Vec<octoii_browser_core::PasskeyRecordMeta>, BrowserError> {
-        Err(missing_vault())
-    }
-    fn revoke(&self, _: &str) -> Result<(), BrowserError> {
-        Err(missing_vault())
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn missing_vault() -> BrowserError {
-    BrowserError::BackendUnavailable("no platform passkey vault is configured".into())
 }
 
 enum Events {
@@ -161,9 +195,9 @@ impl ControlHandler for HostControl {
                 } => {
                     json!(host.resolve_handoff(&handle, &handoff_id, resolution).await?)
                 }
-                ControlRequest::PasskeyList => json!({"credentials":self.vault.list_meta()?}),
+                ControlRequest::PasskeyList => json!({"credentials":self.passkeys.vault()?.list_meta()?}),
                 ControlRequest::PasskeyRevoke { credential_id } => {
-                    host.revoke_agent_passkey(self.vault.as_ref(), &credential_id).await?;
+                    host.revoke_agent_passkey(self.passkeys.vault()?, &credential_id).await?;
                     json!({"revoked":true})
                 }
                 ControlRequest::PasskeyRegister {
@@ -172,21 +206,17 @@ impl ControlHandler for HostControl {
                     label,
                     trigger_ref_id,
                 } => {
-                    json!(
-                        host.register_agent_passkey(self.vault.as_ref(), &handle, approval, &label, &trigger_ref_id)
-                            .await?
-                    )
+                    return self.register_passkey(&handle, approval, &label, &trigger_ref_id).await;
                 }
                 ControlRequest::PasskeyAssert {
                     handle,
                     approval,
                     trigger_ref_id,
+                    credential,
                 } => {
-                    json!(
-                        host.assert_agent_passkey(self.vault.as_ref(), &handle, approval, &trigger_ref_id)
-                            .await?
-                    )
+                    return self.assert_passkey(&handle, approval, &trigger_ref_id, credential).await;
                 }
+                ControlRequest::SubscribeAudit => return Ok(ControlOutput::Subscribe(self.audit.subscribe())),
                 ControlRequest::CloseSessionTabs { owner_session } => json!({"closed":host.close_session_tabs(&owner_session).await?}),
             };
             Ok(ControlOutput::Reply(result))

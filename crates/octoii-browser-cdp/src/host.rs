@@ -24,7 +24,7 @@ use crate::{
     downloads::Downloads,
     egress::{EgressProxy, ProxyCredentials},
     pipe::Pipe,
-    process::{CLOSE_TIMEOUT, ChromiumProcess, data_directory, discover_chromium, now_ms},
+    process::{CLOSE_TIMEOUT, ChromiumProcess, ChromiumSandbox, data_directory, discover_chromium, now_ms},
     string_field,
 };
 
@@ -43,6 +43,7 @@ type Children = Mutex<HashMap<String, VecDeque<oneshot::Receiver<BrowserHandle>>
 #[derive(Debug, Clone)]
 pub struct HostOptions {
     pub profile: ProfileMode,
+    pub chromium_sandbox: ChromiumSandbox,
     pub data_directory: Option<PathBuf>,
     pub idle_timeout: Duration,
     pub approved_eval_digests: BTreeSet<String>,
@@ -58,6 +59,7 @@ impl Default for HostOptions {
     fn default() -> Self {
         Self {
             profile: ProfileMode::Ephemeral,
+            chromium_sandbox: ChromiumSandbox::default(),
             data_directory: None,
             idle_timeout: Duration::from_secs(60),
             approved_eval_digests: BTreeSet::new(),
@@ -225,12 +227,16 @@ impl HostBackend {
         let process = self.pool.lock().await.clone().ok_or(BrowserError::HandleNotFound)?;
         let tab = process
             .tab(&handle.id)
-            .filter(|tab| tab.visible())
+            .filter(|tab| tab.published.load(Ordering::Acquire))
             .ok_or(BrowserError::HandleNotFound)?;
-        if tab.page.handle().owner_session != handle.owner_session {
+        if !tab.page.closed() && tab.page.handle().owner_session != handle.owner_session {
             return Err(BrowserError::PolicyDenied("tab belongs to another session".into()));
         }
         if tab.page.handle() != handle {
+            return Err(BrowserError::HandleNotFound);
+        }
+        process.pipe.check_connected().await?;
+        if tab.page.closed() {
             return Err(BrowserError::HandleNotFound);
         }
         process.touch();
@@ -279,10 +285,10 @@ impl HostProcess {
         let egress = EgressProxy::start(policy.clone()).await?;
         let credentials = egress.credentials();
         let downloads = Downloads::new(&options)?;
-        let (process, reader, writer) = ChromiumProcess::launch(binary, &options, egress.addr())?;
-        let (pipe, messages) = Pipe::new(reader, writer);
+        let (process, reader, writer) = ChromiumProcess::launch(binary, &options, &egress)?;
+        let (pipe, messages) = Pipe::new(reader, writer, process.diagnostics());
         let pipe = Arc::new(pipe);
-        pipe.call(None, "Browser.getVersion", json!({})).await?;
+        pipe.handshake().await?;
         let host = Arc::new(Self {
             pipe: pipe.clone(),
             policy,
@@ -423,10 +429,13 @@ impl HostProcess {
             );
             target
         };
-        let opened = match timeout(Duration::from_secs(20), attached).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(BrowserError::HandleNotFound),
-            Err(_) => Err(BrowserError::Timeout),
+        let opened = tokio::select! {
+            error = self.pipe.disconnection() => Err(error),
+            reply = timeout(Duration::from_secs(20), attached) => match reply {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(BrowserError::HandleNotFound),
+                Err(_) => Err(BrowserError::Timeout),
+            },
         };
         if opened.is_err() {
             self.opens.lock().await.remove(&target);

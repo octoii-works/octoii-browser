@@ -125,6 +125,26 @@ pub struct PasskeyRecordMeta {
     pub sign_count: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasskeyVaultMode {
+    Platform,
+    External,
+    None,
+}
+
+impl Default for PasskeyVaultMode {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") { Self::Platform } else { Self::None }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalPasskeyMaterial {
+    pub meta: PasskeyRecordMeta,
+    pub private_key_pkcs8_b64: SecretText,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasskeyApproval {

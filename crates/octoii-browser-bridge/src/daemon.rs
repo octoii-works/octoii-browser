@@ -12,8 +12,7 @@ use std::{
 use octoii_browser_cdp::{CdpPage, CdpTransport, TabQuota, TabSlot, UploadPolicy};
 use octoii_browser_core::{
     AuditActionKind, AuditSink, BoxFuture, BrowserAction, BrowserError, BrowserHandle, BrowserLocation, CdpMethodPolicy, DiagnosticsBatch,
-    HandoffRequest, HandoffResolution, HandoffState, NoopAuditSink, ObserveRequest, OpenRequest, OriginMode, OriginPolicy, PageView,
-    Sanitizer, SessionId,
+    HandoffRequest, HandoffResolution, HandoffState, ObserveRequest, OpenRequest, OriginMode, OriginPolicy, PageView, Sanitizer, SessionId,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -27,7 +26,7 @@ use tokio::{
 use url::{Host, Origin, Url};
 
 use crate::{
-    ControlHandler,
+    AuditFanout, ControlHandler,
     control::{self, SocketRequest},
     grants::{OriginGrants, exact_origin},
     lease::{MAX_HANDOFF_SECS, TabLeaseKind, TabLeaseTable, state_id},
@@ -51,7 +50,7 @@ pub struct BridgeDaemon {
     grants: OriginGrants,
     uploads: UploadPolicy,
     quota: TabQuota,
-    audit: Arc<dyn AuditSink>,
+    audit: AuditFanout,
 }
 
 impl std::fmt::Debug for BridgeDaemon {
@@ -146,13 +145,13 @@ impl BridgeDaemon {
             grants: OriginGrants::default(),
             uploads,
             quota,
-            audit: Arc::new(NoopAuditSink),
+            audit: AuditFanout::default(),
         })
     }
 
     #[must_use]
     pub fn with_audit_sink(mut self, audit: Arc<dyn AuditSink>) -> Self {
-        self.audit = audit;
+        self.audit = AuditFanout::new(Some(audit));
         self
     }
 
@@ -299,7 +298,7 @@ async fn client(mut stream: UnixStream, session: Arc<Session>) {
     };
     let (id, method, params) = match request {
         SocketRequest::Control { id, request } => {
-            let _ = control::serve_connection(&mut stream, Some((id, request)), Arc::new(remote::RemoteControl(session))).await;
+            let _ = control::serve_connection(&mut stream, Some((id, *request)), Arc::new(remote::RemoteControl(session))).await;
             return;
         }
         SocketRequest::Request { id, method, params } => (id, method, params),
@@ -989,7 +988,7 @@ mod tests {
             leases: Mutex::new(TabLeaseTable::default()),
             quota: TabQuota::new(limit).unwrap(),
             open_timeout: Notify::new(),
-            human: remote::HandoffBridge::new(Arc::new(NoopAuditSink)),
+            human: remote::HandoffBridge::new(AuditFanout::default()),
         };
         (Arc::new(session), outbound)
     }
