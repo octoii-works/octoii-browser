@@ -300,6 +300,9 @@ fn run(arguments: Vec<OsString>) -> CliResult<()> {
     }
     let cli = Cli::parse_from(arguments);
     let control_fd = match &cli.command {
+        Command::Mcp { control_fd: Some(_), .. } if cli.control_socket.is_some() => {
+            return Err(BrowserError::PolicyDenied("--control-fd cannot be used with --control-socket".into()).into());
+        }
         Command::Mcp {
             backend: Backend::User,
             control_fd: Some(_),
