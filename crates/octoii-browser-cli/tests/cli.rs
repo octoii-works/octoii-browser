@@ -73,3 +73,38 @@ fn chrome_origin_argument_runs_native_host_without_a_wrapper() {
     assert_eq!(result.stdout, Vec::<u8>::new());
     assert!(!path.exists());
 }
+
+#[test]
+fn host_profile_private_network_and_eval_flags_reach_mcp() {
+    let valid = Command::new(CLI)
+        .env("OCTOII_BROWSER_CHROME_BIN", "/usr/bin/true")
+        .args([
+            "mcp",
+            "--backend",
+            "host",
+            "--profile",
+            "work",
+            "--allow-private-network",
+            "--allow-origin",
+            "https://10.0.1.2",
+            "--approve-eval-digest",
+            &octoii_browser_core::eval_digest("1+2"),
+        ])
+        .output()
+        .unwrap();
+    assert!(valid.status.success());
+
+    for (flag, value) in [("--profile", "../work"), ("--approve-eval-digest", "foo")] {
+        let invalid = Command::new(CLI)
+            .env("OCTOII_BROWSER_CHROME_BIN", "/usr/bin/true")
+            .args(["mcp", "--backend", "host", flag, value])
+            .output()
+            .unwrap();
+        assert!(!invalid.status.success());
+    }
+    let invalid = Command::new(CLI)
+        .args(["mcp", "--backend", "user", "--allow-private-network"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+}

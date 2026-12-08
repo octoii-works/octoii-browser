@@ -393,4 +393,24 @@ mod tests {
         drop(active);
         assert!(!active_path.exists());
     }
+
+    #[tokio::test]
+    async fn chromium_argv_contains_no_debug_port_or_proxy_credentials() {
+        let proxy = crate::egress::EgressProxy::start(std::sync::Arc::new(octoii_browser_core::OriginPolicy::default()))
+            .await
+            .unwrap();
+        let url = format!("http://{}", proxy.addr());
+        let challenge = serde_json::json!({"source":"Proxy","origin":url});
+        let auth = proxy.credentials().auth_response(&challenge);
+        let arguments = chromium_args(Path::new("/tmp/octoii-fixture"), proxy.addr());
+        let arguments: Vec<_> = arguments.iter().map(|argument| argument.to_string_lossy()).collect();
+        assert!(arguments.iter().any(|arg| arg == "--remote-debugging-pipe"));
+        assert!(arguments.iter().any(|arg| arg == &format!("--proxy-server={url}")));
+        for arg in arguments {
+            assert!(!arg.starts_with("--remote-debugging-port"));
+            for credential in ["username", "password"] {
+                assert!(!arg.contains(auth[credential].as_str().unwrap()));
+            }
+        }
+    }
 }

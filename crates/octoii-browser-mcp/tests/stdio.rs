@@ -67,8 +67,12 @@ impl BrowserBackend for Fixture {
         })))
     }
 
-    fn act(&self, _: &BrowserHandle, _: BrowserAction) -> BackendReply<'_, ActionResult> {
-        Box::pin(ready(Err(BrowserError::StaleElementRef)))
+    fn act(&self, _: &BrowserHandle, action: BrowserAction) -> BackendReply<'_, ActionResult> {
+        Box::pin(ready(match action {
+            BrowserAction::Wait { .. } => Ok(ActionResult::default()),
+            BrowserAction::Navigate { .. } => Err(BrowserError::HandoffRequired(HandoffReason::TwoFactor)),
+            _ => Err(BrowserError::StaleElementRef),
+        }))
     }
 
     fn request_handoff(&self, _: &BrowserHandle, req: HandoffRequest) -> BackendReply<'_, HandoffState> {
@@ -154,6 +158,12 @@ async fn mcp_stdio_lists_and_calls_all_browser_tools() {
     let tools = client.request("tools/list", json!({})).await;
     assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
     assert_eq!(tools["result"]["tools"][2]["inputSchema"]["type"], "object");
+    assert!(
+        tools["result"]["tools"][1]["inputSchema"]
+            .to_string()
+            .contains("annotate_screenshot")
+    );
+    assert!(tools["result"]["tools"][2]["inputSchema"].to_string().contains("WaitCondition"));
 
     let opened = client.call("browser.open", json!({"url":"https://example.com"})).await;
     assert_eq!(opened["structuredContent"], json!(handle()));
@@ -182,6 +192,25 @@ async fn check_tab(client: &mut Client) {
         .await;
     assert_eq!(error["isError"], true);
     assert_eq!(error["structuredContent"]["error"]["code"], "stale_element_ref");
+    let wait = client
+        .call(
+            "browser.act",
+            json!({"handle":handle(),"action":{
+                "kind":"wait","condition":{"kind":"load"},"timeout_ms":500,
+            }}),
+        )
+        .await;
+    assert_eq!(wait["isError"], false);
+    let handoff = client
+        .call(
+            "browser.act",
+            json!({"handle":handle(),"action":{
+                "kind":"navigate","url":"https://example.com/",
+            }}),
+        )
+        .await;
+    assert_eq!(handoff["structuredContent"]["error"]["code"], "handoff_required");
+    assert_eq!(handoff["structuredContent"]["error"]["reason"], "two_factor");
     let started = client
         .call(
             "browser.handoff",

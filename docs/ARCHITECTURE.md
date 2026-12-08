@@ -1,37 +1,37 @@
 # octoii-browser Architecture
 
 ```text
-                           octoii-browser-cli
-                             /      |      \
-                            /       |       \
-                    browser-cdp  browser-mcp  browser-bridge ── Native Messaging ── MV3 extension
-                            \       |       /
-                             \      |      /
-                           octoii-browser-core
+octoii-browser-cli
+  ├── octoii-browser-mcp ── octoii-browser-core
+  ├── octoii-browser-bridge ── octoii-browser-cdp + octoii-browser-core
+  ├── octoii-browser-cdp ── octoii-browser-core
+  └── octoii-browser-core
+
+octoii-browser-bridge ← Native Messaging → Chromium extension
 ```
 
-The arrows represent crate dependencies except for the extension's wire connection. The core crate uses deterministic contracts and validation with no runtime, OS FFI, network, or filesystem dependency. CDP and bridge are independent. MCP receives an `Arc<dyn BrowserBackend>` from the CLI.
+The core crate owns the browser contracts, URL/address policy, accessibility compression, sanitization and CDP allowlists. CDP and bridge share `CdpPage<CdpTransport>`, which owns observations, element references, actions, screenshots and incremental diagnostics. The bridge depends on the CDP crate for this engine. MCP receives an injected `BrowserBackend` from the CLI.
 
 ## Host
 
-`HostBackend` launches Chromium with a private temporary profile, a cleared environment, and private descriptors 3/4 for NUL-delimited CDP. The process is isolated into its own session, and profile leases record the process ID and creation time for safe stale cleanup. Explicit shutdown requests browser close, kills remaining processes in the group and removes the profile.
+The first open starts an isolated Chromium process with a cleared environment, a private profile and private descriptors 3/4. Ephemeral tabs each get their own browser context. Named profiles have a per-profile process lease and persist cookies and site state. When the process has no tabs and reaches its idle threshold, Host closes Chromium and reclaims the process group. Partial profiles from dead processes are pruned at launch.
 
-The normal Chromium resolver and direct network path are disabled. `Fetch.requestPaused` routes HTTP(S) requests to the Rust HTTP broker. Each request checks its URL, resolves the host, rejects disallowed addresses, and pins the connection to the resolved set. The HTTP client preserves the original hostname for HTTP and TLS. The broker verifies each redirect and each following request, strips sensitive headers, and supplies bounded responses over the CDP pipe. The result is a scoped HTTP(S) browser. Protocols requiring Chromium's direct network path, such as WebSocket, are outside that scope.
+Chromium's proxy points to a listener on ephemeral IPv4 loopback. Every request must authenticate using per-launch random credentials. The credentials are delivered through private CDP in response to that proxy's authentication challenge. CDP Fetch checks URLs before continuation. The proxy checks the CONNECT authority or HTTP URL, resolves and checks every address, then dials a pinned socket. Chromium is configured to use the proxy even for loopback destinations. Its resolver permits the proxy listener's literal address and rejects other resolutions. HTTPS, HTTP/2, WebSocket tunnels and HTTP response streams retain Chromium's network semantics.
 
-The page state tracks accessibility references by observation epoch and invalidates them on navigation. Bounded diagnostics carry monotonic cursors. PNG captures are decoded and checked against size and dimension limits before leaving the backend.
+Downloads are bounded and stored in private application storage. The backend tracks popups from leased Host tabs and attaches eligible children. Host can return an artifact or spawned handle from an action and report completed downloads on an observation.
 
 ## UserBrowser
 
-Chrome launches the registered native binary with the extension origin as its first argument. The extension and daemon share bounded four-byte little-endian frames. The backend client uses the same format over a `0600` socket. Both ends verify the peer UID, and the daemon serializes socket binding and stale-file cleanup. TCP ports are unnecessary for either control plane.
+Chrome launches the registered native binary with the extension origin as its first argument. Native Messaging and the local Unix socket share four-byte little-endian frames. Rust-to-extension requests are capped at 1 MiB, extension-to-Rust and UDS frames at 8 MiB. Both socket ends verify the peer UID, and the socket is published with mode `0600`.
 
-An empty lease table exposes no tabs. Agent-opened tabs require a site granted through the popup, are created in a collapsed **Octoii Agents** group, and expire when idle. Active-tab access granted by a toolbar gesture can lend one existing tab. Every lease binds a single exact origin. The daemon verifies handles and policy before forwarding, and the extension binds DOM work to the active top-level document and checks the origin again inside the isolated world. A cross-origin navigation revokes the active lease. A handoff can temporarily visit a different site while agent access is suspended. **Continue** needs a return to the granted origin.
+Only the native side accepts internal CDP commands and events. On UDS, the daemon accepts only the closed browser operations. A leased tab uses `CdpPage<NativeTabTransport>` in the long-running daemon, so element epochs and diagnostic cursors survive individual CLI processes. The extension and Rust enforce the same CDP method/event sets. The extension projects network events to header-free metadata before sending them. Browser-level targets, cookie APIs, and raw response-body APIs are outside the tab transport.
 
-The site policy governs Agent access to documents and the destinations of explicit navigation requests. The user's browser remains responsible for network traffic initiated by loaded pages, including redirects and subresources. The MV3 permissions cover Native Messaging, tab group management, permission prompts, and isolated script injection. The extension requests host access in response to a user gesture and maintains exact origins separately from Chrome's host permission patterns.
+The extension attaches a debugger to individual tabs already approved for the browser session. A lend grants the current exact HTTP(S) origin, including internal destinations that pass the lending policy. Opens require a local site grant or an expiring in-process approval from a trusted host. Agent-owned tabs are grouped and expire when idle. Eligible popups are adopted only from an approved opener. An active cross-origin navigation releases the lease.
 
-A pending handoff locks agent input and exposes only its state. Continue restores the active lease. Reclaim, timeout, or tab closure revokes it and wakes waiting callers. The popup remains available when the current document cannot display the handoff banner. Closing a lent tab via the bridge releases the lease, leaving the tab open.
+Handoff locks the lease and detaches the Chrome debugger. Browser navigation is under human control in this state. Continue requires the granted origin and a fresh debugger attachment. Reclaim, closure and timeout revoke the lease. Script injection in the extension is for the handoff banner and user-initiated element citation. Page automation stays in the shared engine. Arbitrary page Eval is limited to Host and requires prior authorization of its exact digest by the host operator.
 
 ## MCP and CLI
 
-MCP uses JSON-RPC 2.0 newline-delimited stdio, negotiates the protocol version, and exposes `browser.open`, `browser.observe`, `browser.act`, `browser.handoff`, `browser.close`, and `browser.list`. Input schemas derive from the same types used to deserialize tool arguments. An observation includes screenshot metadata in its structured result and image bytes in a separate PNG content block.
+MCP exposes `browser.open`, `browser.observe`, `browser.act`, `browser.handoff`, `browser.close`, and `browser.list` over newline-delimited JSON-RPC. Input schemas come from the Rust contracts. Screenshots are separate PNG content blocks with verified dimensions and digest. The CLI registers Native Messaging hosts, reports readiness, and offers direct commands on active browser leases.
 
-`octoii-browser setup` writes the selected browser's standard per-user Native Messaging manifest. `doctor` reports Chrome discovery, manifest installation, and socket readiness. Direct tab commands use the long-running UserBrowser bridge. See the [README](../README.md) for installation and local commands, and [RFC-0001](rfcs/0001-octoii-browser-architecture.md) for the wire format and milestone gates.
+See the [README](../README.md) for commands and [RFC-0001](rfcs/0001-octoii-browser-architecture.md) for the protocol and milestones.

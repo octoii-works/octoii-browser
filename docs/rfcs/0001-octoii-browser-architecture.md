@@ -149,7 +149,7 @@ octoii-browser/
 
 ### 3.3 封闭动作集（`BrowserAction`）
 
-动作枚举封闭且可审计，禁止任意未分类原始协议直通；**全部 15 个动作在 `Host` 与 `UserBrowser` 上统一由 `CdpPage` 支持**：
+动作枚举封闭且可审计，禁止任意未分类原始协议直通；**两种后端使用同一个 `CdpPage` 实现封闭动作集。任意页面 Eval 仅限隔离 Host。**
 
 - `Navigate { url: String }`
 - `Back`
@@ -168,7 +168,7 @@ octoii-browser/
   - `WaitCondition`: `Text { text: String }` | `UrlContains { substring: String }` | `NetworkIdle { quiet_ms: u64 }` | `Load`
 - `Eval { script: String, approval_digest: String }`
 
-`Eval` 强约束：调用方必须提供 `approval_digest == eval_digest(&script)`（32 字节 BLAKE3 的小写 hex）。后端执行前必须再次核验摘要；不匹配则直接返回 `BrowserError::EvalApprovalMismatch`。宿主或上层 Gate 可基于该摘要实施一次性或缓存审批。
+`Eval` 强约束：调用方必须提供 `approval_digest == eval_digest(&script)`（32 字节 BLAKE3 的小写 hex）。后端执行前必须再次核验摘要；不匹配则直接返回 `BrowserError::EvalApprovalMismatch`。BLAKE3 绑定脚本原文，审批由可信宿主单独授予。Host 实施启动方预批准的摘要白名单，UserBrowser 不执行任意页面脚本。
 
 `ActionResult`: `{ value: Option<Value>, spawned_handle: Option<BrowserHandle>, download: Option<DownloadArtifact> }`——当点击或提交触发策略允许的弹窗/新标签页（`target="_blank"` / `window.open`）或完成文件下载时，自动纳管并在结果中返回对应句柄或下载产物。
 
@@ -190,7 +190,7 @@ octoii-browser/
 1. **Scheme 白名单**：`open` / `Navigate` 仅允许 `http` 与 `https`（可选 `allow_about_blank: bool`，默认 `false`）。一律拒绝 `file:`、`chrome:`、`chrome-extension:`、`edge:`、`javascript:`、`data:`、`blob:`、`ftp:`。
 2. **SSRF 地址封锁**（同时检查 host 字面量与解析后的全部 `IpAddr`）：
    - 拒绝链路本地与云元数据网段：`169.254.0.0/16`、`fe80::/10`、`100.64.0.0/10`（CGNAT）。
-   - 拒绝未指定/组播/文档/保留地址：`0.0.0.0/8`、`::/128`、multicast、IPv6 特殊前缀。
+   - 拒绝未指定/组播/文档/保留地址：`0.0.0.0/8`、`::/128`、multicast、IPv6 特殊前缀。云元数据的 IPv6 地址（如 EC2 的 `fd00:ec2::254`）独立硬拒。
    - 默认拒绝私网地址（RFC1918 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16` 与 IPv6 ULA `fc00::/7`），除非 `allow_private_network: true` 显式开启。
    - 回环地址（`localhost`、`*.localhost`、`127.0.0.0/8`、`::1` 及 IPv4-mapped IPv6 `::ffff:127.0.0.0/104`）：默认全部拒绝，**仅放行** `allowed_loopback_ports: BTreeSet<u16>` 中显式登记的端口（用于本地开发预览与 Octoii `HostPort`）。
    - 对 IPv4-mapped IPv6（`::ffff:a.b.c.d`）先解包为 IPv4 再执行上述全部规则；DNS 返回为空或混合公私网地址时一律拒绝。
@@ -287,7 +287,7 @@ pub trait CdpTransport: Send + Sync {
 4. **进程隔离参数**：
    - `env_clear()` 后仅注入最小安全变量（`PATH`, `HOME`, `TMPDIR`, `LANG`）；
    - `pre_exec` 中 `setsid()` + `dup2` 两条私有匿名管道至 fd 3/4；
-   - 启动参数包含 `--headless=new`, `--remote-debugging-pipe`, `--user-data-dir=<dir>`, `--proxy-server=http://127.0.0.1:<ephemeral_port>`, `--proxy-bypass-list=<-loopback>`, `--host-resolver-rules=MAP * ~NOTFOUND`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, `--disable-quic`, `--no-first-run`, `--disable-background-networking`, `--disable-sync`, `--disable-extensions`, `--password-store=basic`, `--use-mock-keychain`, `--mute-audio`。**严禁**出现 `--remote-debugging-port`。
+   - 启动参数包含 `--headless=new`, `--remote-debugging-pipe`, `--user-data-dir=<dir>`, `--proxy-server=http://127.0.0.1:<ephemeral_port>`, `--proxy-bypass-list=<-loopback>`, `--host-resolver-rules=EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, `--disable-quic`, `--no-first-run`, `--disable-background-networking`, `--disable-sync`, `--disable-extensions`, `--password-store=basic`, `--use-mock-keychain`, `--mute-audio`。**严禁**出现 `--remote-debugging-port`。
 
 ### 4.3 `Host` 强认证本地 Egress Proxy + CDP `Fetch` 双层出站防火墙
 
@@ -372,14 +372,14 @@ Active (debugger attached)
 - 暴露 6 个工具（JSON Schema 由 `octoii-browser-core` 类型自动派生，严格与反序列化一致）：
   1. `browser.open`
   2. `browser.observe`（含 `viewport` 滚动摘要、压缩 `a11y`、增量 `diagnostics`、可选 `annotate_screenshot`；带截图时返回结构化文本块 + `{ type: "image", data, mimeType: "image/png" }`）
-  3. `browser.act`（完整支持 15 个封闭动作含 `Wait`；`Eval` 强校验 `approval_digest`；命中密码/验证/支付字段时返回 `HandoffRequired` 引导调用 `browser.handoff`）
+  3. `browser.act`（封闭动作含 `Wait`；Host 的 `Eval` 核对 `approval_digest` 与宿主批准；命中密码/验证/支付字段时返回 `HandoffRequired` 引导调用 `browser.handoff`）
   4. `browser.handoff`
   5. `browser.close`
   6. `browser.list`
 
 ### 6.2 `octoii-browser-cli`（统一二进制 `octoii-browser`）
 
-- `octoii-browser mcp [--backend host|user|auto] [--profile <name>] [--allow-origin <pattern>]... [--allow-loopback-port <port>]... [--allow-public-internet] [--allow-private-network] [--socket <path>]`
+- `octoii-browser mcp [--backend host|user|auto] [--profile <name>] [--approve-eval-digest <digest>]... [--allow-origin <pattern>]... [--allow-loopback-port <port>]... [--allow-public-internet] [--allow-private-network] [--socket <path>]`
 - `octoii-browser native-host [--socket <path>] [--allow-origin <pattern>]... [--allow-loopback-port <port>]... [--allow-public-internet] [--allow-private-network]`（同时支持 Chrome 唤起时通过 `argv[1]` 以 `chrome-extension://` 开头自动路由进入 `native-host` 模式）
 - `octoii-browser setup [--browser chrome|arc|brave|edge|chromium|all] --extension-id <32-char-id> [--dry-run] [--binary <path>]`
 - `octoii-browser doctor [--socket <path>] [--json]`
@@ -518,7 +518,7 @@ Active (debugger attached)
   - `octoii-browser-bridge` 复用 `octoii_browser_cdp::CdpPage`；升级 Extension → Host / UDS 帧上限至 8 MiB；`UserLent` 改走 `OriginPolicy::check_user_lent_url` 动态放行单页精确 origin；支持受信任宿主触发的 Remote Origin Grant 与弹窗子标签自动纳管；`Handoff` 流程与扩展 `debugger.detach` / `re-attach` 完整闭环；
   - 删除 `extension/src/content-driver.ts` 的全部 DOM 模拟代码，替换为 `extension/src/cdp-policy.ts` + 极薄 `extension/src/overlay.ts`（Shadow DOM Banner & Cite Picker）+ 基于单 Tab `chrome.debugger` 的 `extension/src/background.ts`；同步更新 `extension/manifest.json`。
 - **验证**：
-  - 模拟扩展 ↔ `BridgeDaemon` ↔ `0600` UDS ↔ `BridgeClient` 端到端测试：验证全部 15 个动作、后台静默截图、增量诊断、借出内网/本地标签页、远程站点放行、弹窗自动纳管、跨源自动 `detach` 撤租、`Handoff` 期间立刻 `detach` 且拒绝 `act`、`Continue` 后重新 `attach`。
+  - 模拟扩展 ↔ `BridgeDaemon` ↔ `0600` UDS ↔ `BridgeClient` 端到端测试：验证 14 个 UserBrowser 动作、Eval 拒绝、后台截图、增量诊断、借出内网/本地标签页、远程站点放行、弹窗自动纳管、跨源自动 `detach` 撤租、`Handoff` 期间立刻 `detach` 且拒绝 `act`、`Continue` 后重新 `attach`。
 
 #### R4: `octoii-browser-mcp` + `octoii-browser-cli` + 跨仓安全黄金测试 + 文档同步
 

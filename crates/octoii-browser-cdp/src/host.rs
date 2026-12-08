@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::Duration,
@@ -33,6 +33,7 @@ pub struct HostOptions {
     pub profile: ProfileMode,
     pub data_directory: PathBuf,
     pub idle_timeout: Duration,
+    pub approved_eval_digests: BTreeSet<String>,
 }
 
 impl Default for HostOptions {
@@ -41,6 +42,7 @@ impl Default for HostOptions {
             profile: ProfileMode::Ephemeral,
             data_directory: data_directory(),
             idle_timeout: Duration::from_secs(60),
+            approved_eval_digests: BTreeSet::new(),
         }
     }
 }
@@ -102,6 +104,15 @@ impl HostBackend {
         options.profile.validate()?;
         if !binary.is_absolute() || !options.data_directory.is_absolute() || options.idle_timeout.is_zero() {
             return Err(BrowserError::PolicyDenied("invalid Host paths or idle timeout".into()));
+        }
+        if options
+            .approved_eval_digests
+            .iter()
+            .any(|digest| digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        {
+            return Err(BrowserError::PolicyDenied(
+                "approved Eval digest must be 64 lowercase hexadecimal characters".into(),
+            ));
         }
         Ok(Self {
             binary: binary.into(),
@@ -407,6 +418,14 @@ impl BrowserBackend for HostBackend {
         let handle = handle.clone();
         Box::pin(async move {
             let (process, tab) = self.tab(&handle).await?;
+            if let BrowserAction::Eval { approval_digest, .. } = &action {
+                action.validate()?;
+                if !self.options.approved_eval_digests.contains(approval_digest) {
+                    return Err(BrowserError::PolicyDenied(
+                        "Eval script digest requires approval from the Host operator".into(),
+                    ));
+                }
+            }
             let last = tab.page.latest_download();
             let mut result = tab.page.act(action).await?;
             let mut children = process.children.lock().expect("Host popup handles");
@@ -478,13 +497,15 @@ async fn dispatch_events(mut events: mpsc::Receiver<Value>, pipe: Arc<Pipe>, hos
                 if let Some(session) = event["sessionId"].as_str() {
                     let tab = host.tabs.lock().expect("Host tabs").values().find(|tab|tab.session==session).cloned();
                     if method.starts_with("Fetch.") {
-                        let pipe=pipe.clone();
-                        let credentials=credentials.clone();
-                        let allowed = tab.is_some() && tasks.len() < 256;
-                        let params=params.clone();
-                        let session=session.to_owned();
-                        let method=method.to_owned();
-                        tasks.spawn(async move { gate_fetch(&pipe,&session,&method,params,&host.policy,&credentials,allowed).await });
+                        if tasks.len()>=256 || tab.is_none() {
+                            gate_fetch(&pipe,session,method,params,None,&credentials).await;
+                        } else {
+                            let (pipe,credentials)=(pipe.clone(),credentials.clone());
+                            let (session,method,params)=(session.to_owned(),method.to_owned(),params.clone());
+                            tasks.spawn(async move {
+                                gate_fetch(&pipe,&session,&method,&params,Some(&host.policy),&credentials).await;
+                            });
+                        }
                     } else if let Some(tab)=tab {
                         if method=="Page.frameNavigated" && let Some(frame)=params["frame"]["id"].as_str() {
                             host.downloads.note_frame(frame,&tab.page.handle().id);
@@ -509,20 +530,22 @@ async fn gate_fetch(
     pipe: &Pipe,
     session: &str,
     method: &str,
-    params: Value,
-    policy: &OriginPolicy,
+    params: &Value,
+    policy: Option<&OriginPolicy>,
     credentials: &ProxyCredentials,
-    allowed: bool,
 ) {
     let id = &params["requestId"];
     let (command, response) = if method == "Fetch.authRequired" {
-        let auth = if allowed {
+        let auth = if policy.is_some() {
             credentials.auth_response(&params["authChallenge"])
         } else {
             json!({"response":"CancelAuth"})
         };
         ("Fetch.continueWithAuth", json!({"requestId":id,"authChallengeResponse":auth}))
-    } else if allowed && params["request"]["url"].as_str().is_some_and(|raw| policy.check_url(raw).is_ok()) {
+    } else if policy
+        .zip(params["request"]["url"].as_str())
+        .is_some_and(|(policy, raw)| policy.check_url(raw).is_ok())
+    {
         ("Fetch.continueRequest", json!({"requestId":id}))
     } else {
         ("Fetch.failRequest", json!({"requestId":id,"errorReason":"BlockedByClient"}))

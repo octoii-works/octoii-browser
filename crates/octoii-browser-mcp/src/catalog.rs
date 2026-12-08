@@ -1,7 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use octoii_browser_core::{
-    BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffRequest, ObserveRequest, OpenRequest, PageView,
-    Sanitizer, Viewport,
+    BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, ObserveRequest,
+    OpenRequest, PageView, Sanitizer, Viewport,
 };
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -89,11 +89,11 @@ impl Tool {
         let (description, schema) = match self {
             Self::Open => ("Open a permitted URL and return a browser handle.", schema_for!(Open)),
             Self::Observe => (
-                "Read a tab's text, accessibility tree, diagnostics and optional PNG.",
+                "Read page text, compressed accessibility, viewport and diagnostics. A PNG can include element reference labels.",
                 schema_for!(Observe),
             ),
             Self::Act => (
-                "Apply a browser action. Eval requires a BLAKE3 digest of the approved script.",
+                "Apply a browser action or wait for a condition. Host Eval requires a script digest approved by the operator.",
                 schema_for!(Act),
             ),
             Self::Handoff => (
@@ -213,7 +213,14 @@ fn tool_error(error: &BrowserError) -> Value {
         .ok()
         .and_then(|value| value["code"].as_str().map(str::to_owned));
     let message = Sanitizer::sanitize_text(&error.to_string(), 2_048).0;
-    let payload = json!({"error":{"code":code,"message":message}});
+    let mut payload = json!({"error":{"code":code,"message":message}});
+    if let BrowserError::HandoffRequired(reason) = error {
+        let reason = match reason {
+            HandoffReason::Custom(reason) => HandoffReason::Custom(Sanitizer::sanitize_text(reason, 256).0),
+            reason => reason.clone(),
+        };
+        payload["error"]["reason"] = json!(reason);
+    }
     let mut response = text_value(payload);
     response["isError"] = json!(true);
     response

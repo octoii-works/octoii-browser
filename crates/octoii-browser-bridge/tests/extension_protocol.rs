@@ -162,3 +162,25 @@ fn sample_events() -> [BridgeEvent; 10] {
         },
     ]
 }
+
+#[test]
+fn extension_cdp_methods_and_events_match_rust_exactly() {
+    use octoii_browser_core::CdpMethodPolicy;
+
+    let source = extension_file("src/cdp-policy.ts");
+    for (constant, rust) in [
+        ("METHODS", CdpMethodPolicy::METHODS),
+        ("DENIED_METHODS", CdpMethodPolicy::DENIED_METHODS),
+        ("EVENTS", CdpMethodPolicy::EVENTS),
+    ] {
+        let marker = format!("export const {constant} = ");
+        let literal = source.split_once(&marker).unwrap().1.split_once(" as const;").unwrap().0;
+        let ts: Vec<String> = serde_json::from_str(literal).unwrap();
+        assert_eq!(ts.len(), rust.len(), "{constant}");
+        assert_eq!(
+            ts.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+            rust.iter().copied().collect::<BTreeSet<_>>(),
+            "{constant}",
+        );
+    }
+}

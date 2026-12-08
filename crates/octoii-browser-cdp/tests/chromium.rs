@@ -27,6 +27,7 @@ async fn real_chromium_round_trip() {
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let options = HostOptions {
         data_directory: root.path().into(),
+        approved_eval_digests: [eval_digest("1 + 2")].into(),
         ..HostOptions::default()
     };
     let host = HostBackend::with_binary(&binary, policy, options).unwrap();
@@ -121,6 +122,17 @@ async fn verify_eval_approval(host: &HostBackend, tab: &octoii_browser_core::Bro
     assert!(matches!(
         host.act(tab, eval(String::new())).await,
         Err(BrowserError::EvalApprovalMismatch)
+    ));
+    assert!(matches!(
+        host.act(
+            tab,
+            BrowserAction::Eval {
+                script: "1 + 3".into(),
+                approval_digest: eval_digest("1 + 3")
+            }
+        )
+        .await,
+        Err(BrowserError::PolicyDenied(_))
     ));
     assert_eq!(host.act(tab, eval(eval_digest("1 + 2"))).await.unwrap().value.unwrap(), 3);
 }

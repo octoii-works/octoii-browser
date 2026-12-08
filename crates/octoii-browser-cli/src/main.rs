@@ -9,7 +9,7 @@ use octoii_browser_bridge::{BridgeClient, BridgeDaemon, socket_path};
 use octoii_browser_cdp::{HostBackend, HostOptions, discover_chromium};
 use octoii_browser_core::{
     BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, ObserveRequest,
-    OpenRequest, OriginMode, OriginPattern, OriginPolicy, Viewport, eval_digest,
+    OpenRequest, OriginMode, OriginPattern, OriginPolicy, ProfileMode, Viewport, eval_digest,
 };
 use octoii_browser_mcp::McpServer;
 use serde::Serialize;
@@ -34,6 +34,12 @@ enum Command {
     Mcp {
         #[arg(long, value_enum, default_value_t = Backend::Auto)]
         backend: Backend,
+        /// Reuse a named isolated Host profile.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Authorize an exact BLAKE3 script digest for this Host session.
+        #[arg(long = "approve-eval-digest")]
+        approved_eval_digests: Vec<String>,
         #[command(flatten)]
         policy: Policy,
     },
@@ -103,6 +109,9 @@ struct Policy {
     loopback_ports: Vec<u16>,
     #[arg(long)]
     allow_public_internet: bool,
+    /// Permit RFC1918 and IPv6 ULA addresses under the configured origin policy.
+    #[arg(long)]
+    allow_private_network: bool,
 }
 
 impl From<Policy> for OriginPolicy {
@@ -115,6 +124,7 @@ impl From<Policy> for OriginPolicy {
             },
             allowed_origins: policy.origins,
             allowed_loopback_ports: policy.loopback_ports.into_iter().collect(),
+            allow_private_network: policy.allow_private_network,
             ..Self::default()
         }
     }
@@ -140,7 +150,19 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
     }
     let Cli { socket, json, command } = Cli::parse_from(arguments);
     match command {
-        Command::Mcp { backend, policy } => mcp(socket, backend, policy.into()).await,
+        Command::Mcp {
+            backend,
+            profile,
+            approved_eval_digests,
+            policy,
+        } => {
+            let options = HostOptions {
+                profile: profile.map_or(ProfileMode::Ephemeral, ProfileMode::Named),
+                approved_eval_digests: approved_eval_digests.into_iter().collect(),
+                ..HostOptions::default()
+            };
+            mcp(socket, backend, policy.into(), options).await
+        }
         Command::NativeHost { policy } => native_host(socket, policy.into()).await,
         Command::Setup(options) => print(setup::register(options)?, json),
         Command::Doctor => doctor(socket, json).await,
@@ -156,22 +178,39 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
     }
 }
 
-async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy) -> CliResult<()> {
-    let selected: Arc<dyn BrowserBackend> = match backend {
-        Backend::Host => Arc::new(HostBackend::new(policy, HostOptions::default())?),
-        Backend::User => Arc::new(BridgeClient::new(socket_path(socket)?)),
-        Backend::Auto => {
-            if let Ok(path) = socket_path(socket)
-                && let client = BridgeClient::new(path)
-                && client.ready().await.is_ok()
-            {
-                Arc::new(client)
-            } else {
-                Arc::new(HostBackend::new(policy, HostOptions::default())?)
+async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy, options: HostOptions) -> CliResult<()> {
+    let host_settings = options.profile != ProfileMode::Ephemeral
+        || !options.approved_eval_digests.is_empty()
+        || policy.mode != OriginMode::AllowlistOnly
+        || !policy.allowed_origins.is_empty()
+        || !policy.allowed_loopback_ports.is_empty()
+        || policy.allow_private_network;
+    let user = match backend {
+        Backend::User => {
+            if host_settings {
+                return Err(BrowserError::PolicyDenied("configure UserBrowser origin policy on the native host".into()).into());
+            }
+            Some(BridgeClient::new(socket_path(socket)?))
+        }
+        Backend::Auto if !host_settings => {
+            let client = socket_path(socket).ok().map(BridgeClient::new);
+            match client {
+                Some(client) if client.ready().await.is_ok() => Some(client),
+                _ => None,
             }
         }
+        Backend::Host | Backend::Auto => None,
     };
-    McpServer::new(selected).serve(tokio::io::stdin(), tokio::io::stdout()).await?;
+    if let Some(client) = user {
+        McpServer::new(Arc::new(client))
+            .serve(tokio::io::stdin(), tokio::io::stdout())
+            .await?;
+    } else {
+        let host = Arc::new(HostBackend::new(policy, options)?);
+        let served = McpServer::new(host.clone()).serve(tokio::io::stdin(), tokio::io::stdout()).await;
+        host.shutdown().await;
+        served?;
+    }
     Ok(())
 }
 
