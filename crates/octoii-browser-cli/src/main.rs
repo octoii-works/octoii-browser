@@ -1,5 +1,6 @@
 //! Unified CLI, MCP and Chromium Native Messaging entry points.
 
+mod browser_install;
 mod setup;
 mod trusted;
 
@@ -61,6 +62,9 @@ enum Command {
         /// Host Chromium isolation: internal (default) or an operator-owned external sandbox.
         #[arg(long, value_parser = chromium_sandbox_mode)]
         chromium_sandbox: Option<ChromiumSandbox>,
+        /// Use an explicit absolute Chromium or chrome-headless-shell binary on Host.
+        #[arg(long)]
+        browser_bin: Option<PathBuf>,
         /// Reuse a named isolated Host profile.
         #[arg(long)]
         profile: Option<String>,
@@ -79,7 +83,7 @@ enum Command {
         #[arg(long)]
         allow_mac_code_sign_clone: bool,
         #[command(flatten)]
-        mcp: McpArgs,
+        mcp: Box<McpArgs>,
         #[command(flatten)]
         policy: Policy,
     },
@@ -94,6 +98,8 @@ enum Command {
     },
     /// Register this binary with a Chromium browser.
     Setup(setup::Setup),
+    /// Install an official Chrome for Testing binary.
+    InstallBrowser(browser_install::InstallBrowser),
     /// Report Chromium, Native Messaging and bridge status.
     Doctor,
     /// Open a tab in the connected user browser.
@@ -374,6 +380,7 @@ async fn run_command(cli: Cli, inherited: Option<OwnedFd>) -> CliResult<()> {
             backend,
             passkey_vault,
             chromium_sandbox,
+            browser_bin,
             profile,
             approved_eval_digests,
             approved_eval_files,
@@ -394,6 +401,7 @@ async fn run_command(cli: Cli, inherited: Option<OwnedFd>) -> CliResult<()> {
                 approved_eval_digests.insert(approved_file_digest(&path)?);
             }
             let options = HostOptions {
+                browser_binary: browser_bin,
                 profile: profile.map_or(ProfileMode::Ephemeral, ProfileMode::Named),
                 approved_eval_digests,
                 download_directory: download_dir,
@@ -407,7 +415,7 @@ async fn run_command(cli: Cli, inherited: Option<OwnedFd>) -> CliResult<()> {
                 passkey_vault,
                 chromium_sandbox,
             };
-            mcp(socket, control, backend, policy, host, rpc).await
+            mcp(socket, control, backend, policy, host, *rpc).await
         }
         Command::NativeHost {
             policy,
@@ -418,6 +426,7 @@ async fn run_command(cli: Cli, inherited: Option<OwnedFd>) -> CliResult<()> {
             native_host(socket, policy, uploads, max_tabs_per_session, audit_log).await
         }
         Command::Setup(options) => print(setup::register(options)?, json),
+        Command::InstallBrowser(options) => print(browser_install::install(options).await?, json),
         Command::Doctor => doctor(socket, json).await,
         Command::EvalDigest { script } => {
             if json {
@@ -480,6 +489,7 @@ async fn mcp(
         || options.download_directory.is_some()
         || options.max_tabs_per_session != HostOptions::default().max_tabs_per_session
         || options.allow_mac_code_sign_clone
+        || options.browser_binary.is_some()
         || passkey_vault.is_some()
         || chromium_sandbox.is_some()
         || matches!(control, Some(McpControl::Inherited(_)))
@@ -591,10 +601,12 @@ async fn doctor(socket: Option<PathBuf>, json: bool) -> CliResult<()> {
         }
         Err(error) => serde_json::json!({"path":null,"ready":false,"error":error}),
     };
-    print(
-        serde_json::json!({"chromium":discover_chromium(),"manifests":setup::status(),"bridge":bridge}),
-        json,
-    )
+    let chromium = discover_chromium();
+    let mut report = json!({"chromium":chromium,"manifests":setup::status(),"bridge":bridge});
+    if chromium.is_none() {
+        report["install_hint"] = json!("octoii-browser install-browser");
+    }
+    print(report, json)
 }
 
 async fn direct(backend: BridgeClient, command: Command, json: bool) -> CliResult<()> {

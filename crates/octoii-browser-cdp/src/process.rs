@@ -27,43 +27,6 @@ mod diagnostics;
 pub(crate) use diagnostics::LaunchDiagnostics;
 
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
-const CHROMIUM_APPS: &[(&str, &str)] = &[
-    ("Google Chrome", "Google Chrome"),
-    ("Chromium", "Chromium"),
-    ("Brave Browser", "Brave Browser"),
-    ("Microsoft Edge", "Microsoft Edge"),
-];
-
-#[must_use]
-pub fn discover_chromium() -> Option<PathBuf> {
-    if let Some(candidate) = env::var_os("OCTOII_BROWSER_CHROME_BIN") {
-        let candidate = PathBuf::from(candidate);
-        return executable(&candidate).then_some(candidate);
-    }
-    let path = env::var_os("PATH").unwrap_or_default();
-    let path_chromium = || {
-        env::split_paths(&path)
-            .flat_map(|folder| ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"].map(|name| folder.join(name)))
-            .find(|path| executable(path))
-    };
-    let mac_app = |root: &Path| {
-        CHROMIUM_APPS
-            .iter()
-            .map(|(app, binary)| root.join(format!("Applications/{app}.app/Contents/MacOS/{binary}")))
-            .find(|path| executable(path))
-    };
-    if cfg!(target_os = "macos") {
-        mac_app(Path::new("/"))
-            .or_else(path_chromium)
-            .or_else(|| mac_app(&env::home_dir()?))
-    } else {
-        path_chromium()
-    }
-}
-
-fn executable(path: &Path) -> bool {
-    path.is_absolute() && fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
-}
 
 pub(crate) fn now_ms() -> u64 {
     u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()).unwrap_or(u64::MAX)
@@ -298,7 +261,7 @@ impl ChromiumProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .args(chromium_args(dir, proxy.addr(), options));
+            .args(chromium_args(binary, dir, proxy.addr(), options));
         // SAFETY: Only async-signal-safe operations run after fork. Sources are distinct
         // CLOEXEC descriptors above 4, so dup2 cannot overwrite either source.
         unsafe {
@@ -331,11 +294,10 @@ impl ChromiumProcess {
     }
 }
 
-fn chromium_args(dir: &Path, proxy: SocketAddr, options: &HostOptions) -> Vec<OsString> {
+fn chromium_args(binary: &Path, dir: &Path, proxy: SocketAddr, options: &HostOptions) -> Vec<OsString> {
     let mut dir_arg = OsString::from("--user-data-dir=");
     dir_arg.push(dir);
     let mut args: Vec<OsString> = [
-        "--headless=new",
         "--remote-debugging-pipe",
         "--no-first-run",
         "--no-default-browser-check",
@@ -358,6 +320,12 @@ fn chromium_args(dir: &Path, proxy: SocketAddr, options: &HostOptions) -> Vec<Os
     .into_iter()
     .map(OsString::from)
     .collect();
+    if !binary
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains("headless-shell"))
+    {
+        args.push("--headless=new".into());
+    }
     if options.chromium_sandbox == ChromiumSandbox::External {
         args.extend(["--no-sandbox".into(), "--disable-gpu".into()]);
     }
@@ -454,7 +422,8 @@ mod tests {
         let url = format!("http://{}", proxy.addr());
         let challenge = serde_json::json!({"source":"Proxy","origin":url});
         let auth = proxy.credentials().auth_response(&challenge);
-        let arguments = chromium_args(Path::new("/tmp/octoii-fixture"), proxy.addr(), &HostOptions::default());
+        let binary = Path::new("/tmp/octoii-fixture/chrome");
+        let arguments = chromium_args(binary, Path::new("/tmp/octoii-fixture"), proxy.addr(), &HostOptions::default());
         let arguments: Vec<_> = arguments.iter().map(|argument| argument.to_string_lossy()).collect();
         assert!(arguments.iter().any(|arg| arg == "--remote-debugging-pipe"));
         assert!(arguments.iter().any(|arg| arg == &format!("--proxy-server={url}")));
@@ -464,6 +433,7 @@ mod tests {
             cfg!(target_os = "macos")
         );
         let opted_in = chromium_args(
+            binary,
             Path::new("/tmp/octoii-fixture"),
             proxy.addr(),
             &HostOptions {
@@ -473,6 +443,7 @@ mod tests {
         );
         assert!(!opted_in.iter().any(|arg| arg == "--disable-features=MacAppCodeSignClone"));
         let external = chromium_args(
+            binary,
             Path::new("/tmp/octoii-fixture"),
             proxy.addr(),
             &HostOptions {
@@ -488,5 +459,16 @@ mod tests {
                 assert!(!arg.contains(auth[credential].as_str().unwrap()));
             }
         }
+    }
+
+    #[test]
+    fn headless_flag_depends_on_the_binary_basename() {
+        let dir = Path::new("/tmp/octoii-fixture");
+        let proxy = SocketAddr::from(([127, 0, 0, 1], 8080));
+        let options = HostOptions::default();
+        let chrome = chromium_args(Path::new("/tmp/chrome-headless-shell/chrome"), dir, proxy, &options);
+        let shell = chromium_args(Path::new("/tmp/chrome-headless-shell"), dir, proxy, &options);
+        assert!(chrome.iter().any(|arg| arg == "--headless=new"));
+        assert_eq!(chrome.into_iter().filter(|arg| arg != "--headless=new").collect::<Vec<_>>(), shell);
     }
 }

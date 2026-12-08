@@ -9,7 +9,13 @@ cargo build --release -p octoii-browser-cli
 target/release/octoii-browser doctor
 ```
 
-Use Rust 1.100 or later. Set `OCTOII_BROWSER_CHROME_BIN` to an absolute executable path to select a specific Chromium installation.
+Use Rust 1.100 or later. Install the official minimal Chromium build for Host with this command.
+
+```sh
+target/release/octoii-browser install-browser --if-missing
+```
+
+The installer defaults to stable Chrome for Testing `chrome-headless-shell` on arm64 and x86-64 macOS and Linux. Use `--flavor chrome` for the full build, `--version` to select an exact release, or `--dry-run` to resolve the artifact without writing files. To use a custom installation location, pass `--dest <dir>` and set `OCTOII_BROWSER_DIR` to that directory when running MCP. MCP discovers installed binaries locally.
 
 ## Host
 
@@ -18,6 +24,8 @@ target/release/octoii-browser mcp --backend host --allow-origin https://example.
 ```
 
 Add the command and arguments to your MCP client. Call `browser.open` with `{"url":"https://example.com"}`, then pass its handle to `browser.observe`, `browser.act`, or `browser.close`. The default `viewport` view returns a compact tree with clickable references. Use `full_page` for offscreen elements, `markdown` for rendered article content, `html` for sanitized markup, or `minimal` for metadata. For example, `{"view":"markdown","root_selector":"main"}` extracts a specific container. Request an annotated screenshot with `{"screenshot":{"annotate":true}}`. JPEG is the default.
+
+Host checks `OCTOII_BROWSER_CHROME_BIN` first, then `--browser-bin <absolute-path>`, the managed installation, and system browsers. Use `doctor` to see the default selection.
 
 For local sites, pass `--allow-loopback-port 3000`. Repeat `--allow-origin` for origins used by the page and its resources. `--allow-public-internet` opts in to public browsing with the normal address checks. `--allow-private-network` permits RFC1918/ULA addresses under the configured origin policy. Loopback still requires an explicit port.
 

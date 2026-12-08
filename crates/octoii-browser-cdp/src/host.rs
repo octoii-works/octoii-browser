@@ -21,10 +21,11 @@ use tokio::{
 
 use crate::{
     CdpPage, CdpTransport, PageScope, UploadPolicy,
+    discovery::discover_chromium_for,
     downloads::Downloads,
     egress::{EgressProxy, ProxyCredentials},
     pipe::Pipe,
-    process::{CLOSE_TIMEOUT, ChromiumProcess, ChromiumSandbox, data_directory, discover_chromium, now_ms},
+    process::{CLOSE_TIMEOUT, ChromiumProcess, ChromiumSandbox, data_directory, now_ms},
     string_field,
 };
 
@@ -44,6 +45,8 @@ type Children = Mutex<HashMap<String, VecDeque<oneshot::Receiver<BrowserHandle>>
 pub struct HostOptions {
     pub profile: ProfileMode,
     pub chromium_sandbox: ChromiumSandbox,
+    /// Absolute Chromium executable path used by Host discovery after the environment override.
+    pub browser_binary: Option<PathBuf>,
     pub data_directory: Option<PathBuf>,
     pub idle_timeout: Duration,
     pub approved_eval_digests: BTreeSet<String>,
@@ -60,6 +63,7 @@ impl Default for HostOptions {
         Self {
             profile: ProfileMode::Ephemeral,
             chromium_sandbox: ChromiumSandbox::default(),
+            browser_binary: None,
             data_directory: None,
             idle_timeout: Duration::from_secs(60),
             approved_eval_digests: BTreeSet::new(),
@@ -156,14 +160,14 @@ impl CdpTransport for PipeTransport {
 
 impl HostBackend {
     /// # Errors
-    /// Returns an error if no supported Chromium installation can be discovered.
+    /// Returns an error for invalid options, an unusable explicit binary, or no discovered installation.
     pub fn new(policy: OriginPolicy, options: HostOptions) -> Result<Self, BrowserError> {
-        let binary = discover_chromium().ok_or_else(|| {
-            BrowserError::BackendUnavailable("install Chromium or set OCTOII_BROWSER_CHROME_BIN to its absolute path".into())
-        })?;
+        let binary = discover_chromium_for(&options)?;
         Self::with_binary(&binary, policy, options)
     }
 
+    /// Construct a Host using the given path directly.
+    ///
     /// # Errors
     /// Returns an error for invalid options or a relative browser path.
     pub fn with_binary(binary: &Path, policy: OriginPolicy, mut options: HostOptions) -> Result<Self, BrowserError> {
@@ -997,6 +1001,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::discover_chromium;
 
     #[tokio::test]
     async fn real_chromium_authenticates_the_initial_popup_request_without_cached_credentials() {

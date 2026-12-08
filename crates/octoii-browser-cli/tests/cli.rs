@@ -168,3 +168,35 @@ fn host_profile_private_network_and_eval_flags_reach_mcp() {
         .unwrap();
     assert!(!invalid.status.success());
 }
+
+#[test]
+fn install_if_missing_reuses_configured_browser_without_creating_destination() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("managed");
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_octoii-browser"))
+        .env("OCTOII_BROWSER_CHROME_BIN", "/usr/bin/true")
+        .args(["install-browser", "--if-missing", "--json", "--dest"])
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["status"], "already_available");
+    assert_eq!(report["binary"], "/usr/bin/true");
+    assert!(!destination.exists());
+}
+
+#[test]
+fn doctor_advertises_explicit_install_for_a_missing_browser() {
+    let root = tempfile::tempdir().unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_octoii-browser"))
+        .env("HOME", root.path())
+        .env("OCTOII_BROWSER_CHROME_BIN", root.path().join("missing"))
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(report["chromium"].is_null());
+    assert_eq!(report["install_hint"], "octoii-browser install-browser");
+}

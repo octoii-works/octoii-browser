@@ -20,6 +20,8 @@ Chromium's proxy points to a listener on ephemeral IPv4 loopback. Every request 
 
 Downloads are bounded and stored in private application storage. Host pauses new targets at auto-attach, installs the Fetch gate, then resumes Chromium. It publishes eligible popups after their first navigation. Host can return an artifact or spawned handle from an action and report completed downloads on an observation. Explicit upload roots are resolved at startup. Both backends canonicalize requested files, require regular files inside a configured root, and check the sensitive form guard before supplying the path to Chromium.
 
+The CLI's explicit `install-browser` command retrieves Google Chrome for Testing over Rustls. Every HTTPS redirect is checked against the official hosts. The CLI bounds downloaded bytes, extracted bytes and entry count, and checks archive paths and symbolic links before publishing a version. It publishes the artifact under a private version directory and updates the `current` pointer atomically. CDP only reads the local installation pointer and launches the selected executable. The installer is the only path that downloads Chromium.
+
 ## UserBrowser
 
 Chrome launches the registered native binary with the extension origin as its first argument. Native Messaging and the local Unix socket share four-byte little-endian frames. Rust-to-extension requests are capped at 1 MiB, extension-to-Rust frames at 8 MiB, and Unix socket frames at 4 MiB. Both socket ends verify the peer UID, and the socket is published with mode `0600`.
@@ -55,4 +57,4 @@ The launcher can put Host in a private scratch directory with an inherited contr
 
 Select `--chromium-sandbox external` only when the launcher supplies the outer isolation. The default uses Chromium's multiprocess sandbox.
 
-See the [README](../README.md) for commands and [RFC-0002](rfcs/0002-agent-os-interop.md) for the interop and handoff contracts.
+See the [README](../README.md) for commands, [RFC-0002](rfcs/0002-agent-os-interop.md) for the interop and handoff contracts, and [RFC-0003](rfcs/0003-platform-and-pluggable-architecture.md) for providers and managed installation.
