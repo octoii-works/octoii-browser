@@ -55,7 +55,7 @@ async fn real_chromium_handoff_isolates_agents_and_keeps_approved_secret_out_of_
         &binary,
         policy,
         HostOptions {
-            data_directory: directory.path().into(),
+            data_directory: Some(directory.path().into()),
             approved_eval_digests: [eval_digest(READ_ECHO)].into(),
             ..HostOptions::default()
         },

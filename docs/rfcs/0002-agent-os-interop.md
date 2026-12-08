@@ -291,15 +291,21 @@ pub trait AuditSink: Send + Sync {
 | 能力 | Agent（MCP `browser.*`）能否调用 | 允许的调用面 |
 | --- | :---: | --- |
 | `browser.handoff(begin / wait)` | **是** | MCP / CLI / Rust API |
-| `SecretFill`（零知识凭据/OTP 注入 & 自动填充确认提交） | **绝对禁止** | 仅受信任宿主经 **`0600` 特权控制 UDS**（`UserBrowser` 复用 `BridgeDaemon` `--socket`；`Host` 经 `octoii-browser mcp --control-socket <path>` 暴露同一套 Peer-UID 校验协议）、进程内 Rust API、或 CLI 从 **stdin/fd** 读取密文（**严禁命令行 argv**） |
-| `HandoffScreencast`（实时画面流 + 人类专属坐标/按键输入） | **绝对禁止** | 仅受信任宿主经 **`0600` 特权控制 UDS**（可由 Octoii `peer_mesh` 等加密认证通道承载）或进程内 Rust API |
-| `Passkey` 注册与单次断言（CDP `WebAuthn`） | **绝对禁止** | 仅受信任宿主经 **`0600` 特权控制 UDS** / Rust API / CLI 在持有**单次人类审批令牌**时调用 |
+| `SecretFill`（零知识凭据/OTP 注入 & 自动填充确认提交） | **绝对禁止** | 受信任宿主经同 UID 控制连接或进程内 Rust API 注入。路径模式的 CLI 从 stdin 读取密文，严禁经 argv 传递 |
+| `HandoffScreencast`（实时画面流 + 人类专属坐标/按键输入） | **绝对禁止** | 受信任宿主经同 UID 控制连接（可由 Octoii `peer_mesh` 等加密认证通道承载）或进程内 Rust API |
+| `Passkey` 注册与单次断言（CDP `WebAuthn`） | **绝对禁止** | 受信任宿主经 Host 控制连接或 Rust API 在持有单次人类审批令牌时调用 |
 
-> **带外控制面统一（One concept, one place）**：`octoii-browser mcp` 默认不创建任何监听 socket；仅当受信任宿主显式传入 `--control-socket <path>` 时，才在宿主指定目录创建 `0600` 且强制 `peer_cred().uid() == euid` 校验的 Unix Socket，与 `octoii-browser-bridge` 共用同一套帧协议与特权控制 RPC。其生命周期与沙箱契约如下：
-> 1. **零 `$HOME` 硬编码**：`--control-socket` / `--artifact-dir` / `--download-dir` / `--idempotency-store` / `--audit-log` 全部严格尊重宿主传入路径，兼容受控沙箱 `scratch` 目录；
+> **带外控制面**。Host MCP 支持使用 `--control-socket <path>` 监听 `0600` Unix socket，或使用 `--control-fd <fd>` 接收已连接的 Unix 流。两项互斥，默认关闭。`--control-fd` 仅用于 Host，`auto` 选中 Host，`user` 拒绝。`UserBrowser` 复用 `BridgeDaemon --socket`。两种传输共用同 UID 校验、帧协议与特权 RPC。
+> 1. **显式存储路径**。`--control-socket`、`--artifact-dir`、`--download-dir`、`--idempotency-store` 和 `--audit-log` 尊重宿主传入的路径。临时 profile 使用 `TMPDIR`。显式下载目录与临时 profile 组合使用时无需访问 `$HOME` 下的应用数据目录。
 > 2. **Stale Socket 安全接管与退出清理**：绑定 `--control-socket` 前先尝试 `connect()`——仅返回 `ECONNREFUSED` 时才 `unlink` 重绑，连通则报错拒绝覆盖活实例；进程退出 / `SIGTERM` / stdio EOF 时必先发 `Page.stopScreencast` + `detach` 再 `unlink` 套接字；
 > 3. **帧上限、状态推送与级联清理**：控制面 UDS 帧上限设为 **`4 MiB`**（覆盖 `2 MiB` `HandoffScreencast` 单帧，与 Agent MCP `128 KiB` 彻底隔离）；支持向控制面订阅连接单向推送轻量 `HandoffStateChanged` 事件；提供带外 `CloseSessionTabs { owner_session }` 原语（永不暴露给 LLM MCP），供宿主在级联停机或归档会话时一次性回收残留标签页；
 > 4. **稳定 Handoff 载荷与精准错误码**：`HandoffState::WaitingForHuman` 稳定携带 `handoff_id`、`handle_id`、`origin`、`reason`、`instructions`、`started_at_ms`、`expires_at_ms: Option<u64>`；控制面与 `BrowserError` 显式区分 `HandoffNotActive`（`handoff_not_active`）、`ApprovalExpiredOrReplayed`（`approval_expired_or_replayed`）、`OriginOrRpMismatch`（`origin_or_rp_mismatch`）与 `PasskeyHardwareRequired`（`passkey_hardware_required`），避免宿主解析错误文案。
+
+#### 继承控制连接（`--control-fd`）
+
+宿主创建 `socketpair(AF_UNIX, SOCK_STREAM)`，保留一端并把另一端的 fd 编号传给子进程。子进程接管 fd，拒绝 `0`、`1`、`2`、文件、管道、监听 socket 和未连接的流。两端地址为 `AF_UNIX`，对端有效 UID 与当前进程一致。接管后设置 `FD_CLOEXEC` 和非阻塞。此路径不会绑定、监听、接受或清理 pathname socket，也无需 pathname `chmod`。
+
+单连接上的每条消息使用四字节小端长度和 JSON 正文，最大 `4 MiB`。宿主以 `{"type":"control","id":1,"request":{"method":"subscribe_handoffs"}}` 发送请求。并发请求使用各自的 `id`，回复格式保持 `{"type":"control_reply","id":1,"ok":true,"result":{"subscribed":true}}`。订阅确认之后，服务端在同一连接推送 `ControlEvent` JSON。命令执行和订阅各有 32 个并发槽位。慢接收端会丢失部分截图帧。已开始发送的帧结束后，回复和接管状态变更优先于新的截图帧。控制连接 EOF、MCP stdin EOF 或 `SIGTERM` 结束订阅并关闭隔离 Chromium。
 
 ### 4.2 零知识凭据 / OTP 注入（`SecretFill`）
 
@@ -374,9 +380,9 @@ pub trait AuditSink: Send + Sync {
 | --- | --- | --- |
 | `octoii-browser-core` | `ObserveView`（`Viewport` / `FullPage` / `Markdown` / `Html` / `Minimal`）、`ScreenshotFormat`（`Jpeg { quality }` / `Png`）、`ScreenshotMode`、`ScreenshotRequest`、`ScreenshotArtifact`（通用 JPEG/PNG 校验）、紧凑缩进树渲染器（取代 `PageView.a11y` 与重复 `text`，输出 `PageView.{view, content, content_truncated, diagnostics_truncated}`）、`OpenRequest.owner_session`、`BrowserHandle.owner_session`、`BrowserBackend::list(owner_session)`、`HandoffState::WaitingForHuman.{handle_id, origin, expires_at_ms}`、`BrowserError::{SelectorNotFound, HandoffNotActive, ApprovalExpiredOrReplayed, OriginOrRpMismatch, PasskeyHardwareRequired}`、全量输出 `JsonSchema`、`BrowserHook` + `HookedBackend`、`AuditSink` + `AuditEvent.{idempotency_key, handoff_id}`、`SecretText` (`zeroize`)、`SecretFillRequest`、`ScreencastConfig` / `HumanInputEvent`、`PasskeyRecordMeta` / `PasskeyApproval`、`CdpMethodPolicy::HANDOFF_SCREENCAST_*` | 新增纯内存的 `zeroize` 与 JPEG 解码器。继续**禁止** `tokio`/网络/文件 I/O/OS FFI |
 | `octoii-browser-cdp` | `CdpPage::observe` 落地紧凑缩进树（先视口/可见性裁剪与弹窗优先、仅交互节点分配 `ref_id`、复合容器与 `<select>` 折叠）、`Markdown`（实时 DOM 转 GFM Markdown）与 `Html`（脱敏清洗 HTML）抽取、`root_selector` 容器裁剪、JPEG/PNG 截图；`HostOptions.{download_directory, max_tabs_per_session, audit_sink}`；`HostBackend` 多会话 `owner_session` 隔离、弹窗继承/配额与 `close_session_tabs`；`Host` 侧 `SecretFill`（单次 `approval_id` 防重放）、`HandoffScreencast`、`webauthn`（虚拟认证器 RAII + `PasskeyVault`）与 `AuditSink` 打点 | 零新 TCP 监听端口；`reqwest` 继续禁用 |
-| `octoii-browser-bridge` | `TabLeaseTable` 增加 `owner_session` 隔离、`max_tabs_per_session` 配额与 `close_session_tabs`；UDS 协议（`4 MiB` 控制面帧上限）新增特权 `HandoffSecretFill`、`HandoffScreencastStart/Input/Stop`、`HandoffRemoteAttach`、`Passkey*`、`CloseSessionTabs` 与 `HandoffStateChanged` 推送，并提供可复用的 `ControlServer`（`connect()` 探测安全接管 + 退出清理，供 `Host` MCP `--control-socket` 与 `BridgeDaemon` 共用）；对接 `AuditSink` | 仍仅走 `0600` UDS（Peer UID 校验）+ Native Messaging |
+| `octoii-browser-bridge` | `TabLeaseTable` 增加 `owner_session` 隔离、`max_tabs_per_session` 配额与 `close_session_tabs`；UDS 协议（`4 MiB` 控制面帧上限）新增特权 `HandoffSecretFill`、`HandoffScreencastStart/Input/Stop`、`HandoffRemoteAttach`、`Passkey*`、`CloseSessionTabs` 与 `HandoffStateChanged` 推送，并提供可复用的 `ControlServer`（`connect()` 探测安全接管 + 退出清理，供 `Host` MCP 的 `--control-socket`、`--control-fd` 与 `BridgeDaemon` 共用）；对接 `AuditSink` | 仍仅走 `0600` UDS（Peer UID 校验）+ Native Messaging |
 | `octoii-browser-mcp` | 6 工具补齐 `outputSchema` + `annotations`；`content[0].text` 单行摘要瘦身 + `--max-response-bytes` 确定性裁剪（`diagnostics` → `content`）；`McpOptions.{artifact_dir, screenshot_policy, max_response_bytes, owner_session, idempotency_store}`；内容寻址 `<blake3_hex>.jpg|.png` 落盘；`IdempotencyStore`（single-flight + LRU/TTL + Write-Before-Reply `0600` 持久回执）；拒绝伪造 `owner_session` | 仍通过 `Arc<dyn BrowserBackend>` 注入，零具体后端耦合 |
-| `octoii-browser-cli` | `mcp` 新增 `--artifact-dir`, `--screenshot-policy`, `--max-response-bytes`, `--download-dir`, `--owner-session`, `--max-tabs-per-session`, `--approve-eval-file`, `--idempotency-store`, `--audit-log`（含 `16 MiB × 2` 有界轮转）, `--control-socket`；`handoff` 新增 `secret-fill`（仅 stdin 读取密文，支持连接 `--socket` 或 `--control-socket`）；`passkey` 管理子命令（`list`/`revoke`） | 严禁通过 argv 传递任何密码/OTP；全部路径参数无 `$HOME` 硬编码 |
+| `octoii-browser-cli` | `mcp` 新增 `--artifact-dir`, `--screenshot-policy`, `--max-response-bytes`, `--download-dir`, `--owner-session`, `--max-tabs-per-session`, `--approve-eval-file`, `--idempotency-store`, `--audit-log`（含 `16 MiB × 2` 有界轮转）, `--control-socket` 与 `--control-fd`；`handoff` 新增 `secret-fill`（仅 stdin 读取密文，支持连接 `--socket` 或 `--control-socket`）；`passkey` 管理子命令（`list`/`revoke`） | 严禁通过 argv 传递任何密码/OTP；全部路径参数无 `$HOME` 硬编码 |
 | `extension/` | `cdp-policy.ts` 同步 `HANDOFF_SCREENCAST_METHODS` / `HANDOFF_SCREENCAST_EVENTS`；`background.ts` 增加仅在 `WaitingForHuman` 远程接管期间生效的 `handoff.remote_attach` / `handoff.screencast` 门禁（结束立即 `detach`） | `manifest.json` 权限**零新增**（仍严禁 `cookies`/`webRequest`/`<all_urls>` 等） |
 
 ---

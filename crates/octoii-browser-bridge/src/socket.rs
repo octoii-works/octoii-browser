@@ -3,7 +3,7 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io,
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, OwnedFd, RawFd},
         unix::{
             fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
             net::UnixStream as StdStream,
@@ -139,6 +139,59 @@ pub(crate) fn authenticate(stream: &UnixStream) -> Result<(), BrowserError> {
         return Err(untrusted_socket());
     }
     Ok(())
+}
+
+pub(crate) fn inherited_stream(fd: OwnedFd) -> Result<UnixStream, BrowserError> {
+    let raw = fd.as_raw_fd();
+    // SAFETY: Every syscall below uses the live, exclusively owned descriptor.
+    unsafe {
+        if raw < 3 || libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+            return Err(untrusted_socket());
+        }
+    }
+    let file = File::from(fd);
+    if !file.metadata().map_err(|_| untrusted_socket())?.file_type().is_socket() || socket_option(raw, libc::SO_TYPE)? != libc::SOCK_STREAM
+    {
+        return Err(untrusted_socket());
+    }
+    // Darwin does not expose SO_ACCEPTCONN. A listening or unconnected Unix
+    // stream fails getpeername on every supported platform.
+    #[cfg(not(target_os = "macos"))]
+    if socket_option(raw, libc::SO_ACCEPTCONN)? != 0 {
+        return Err(untrusted_socket());
+    }
+    if !unix_endpoints(raw) {
+        return Err(untrusted_socket());
+    }
+    let stream = StdStream::from(OwnedFd::from(file));
+    stream.set_nonblocking(true).map_err(|_| untrusted_socket())?;
+    let stream = UnixStream::from_std(stream).map_err(|error| io_error(&error))?;
+    authenticate(&stream)?;
+    Ok(stream)
+}
+
+fn socket_option(fd: RawFd, name: libc::c_int) -> Result<libc::c_int, BrowserError> {
+    let mut option = 0;
+    let mut length = libc::socklen_t::try_from(size_of_val(&option)).expect("socket option size");
+    let expected = length;
+    // SAFETY: The kernel can write an integer to option and update its length.
+    let result = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, name, (&raw mut option).cast(), &raw mut length) };
+    if result == 0 && length == expected {
+        Ok(option)
+    } else {
+        Err(untrusted_socket())
+    }
+}
+
+fn unix_endpoints(fd: RawFd) -> bool {
+    [libc::getsockname, libc::getpeername].into_iter().all(|address| {
+        // SAFETY: A zeroed sockaddr_storage is a valid output buffer. Both calls
+        // update it and its length, including for unnamed Unix socket pairs.
+        let mut endpoint: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut length = libc::socklen_t::try_from(size_of_val(&endpoint)).expect("socket address size");
+        let result = unsafe { address(fd, (&raw mut endpoint).cast(), &raw mut length) };
+        result == 0 && libc::c_int::from(endpoint.ss_family) == libc::AF_UNIX
+    })
 }
 
 fn untrusted_socket() -> BrowserError {

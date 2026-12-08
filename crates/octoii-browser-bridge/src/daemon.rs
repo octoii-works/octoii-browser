@@ -299,7 +299,7 @@ async fn client(mut stream: UnixStream, session: Arc<Session>) {
     };
     let (id, method, params) = match request {
         SocketRequest::Control { id, request } => {
-            control::operate(stream, id, request, &remote::RemoteControl(session)).await;
+            let _ = control::serve_connection(&mut stream, Some((id, request)), Arc::new(remote::RemoteControl(session))).await;
             return;
         }
         SocketRequest::Request { id, method, params } => (id, method, params),

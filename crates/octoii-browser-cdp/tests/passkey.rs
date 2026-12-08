@@ -44,7 +44,7 @@ async fn chromium_provisions_asserts_and_revokes_a_dedicated_passkey() {
         &binary,
         policy,
         HostOptions {
-            data_directory: root.path().join("data"),
+            data_directory: Some(root.path().join("data")),
             ..HostOptions::default()
         },
     )

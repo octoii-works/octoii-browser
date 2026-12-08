@@ -27,7 +27,7 @@ async fn real_chromium_round_trip() {
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let options = HostOptions {
-        data_directory: root.path().into(),
+        data_directory: Some(root.path().into()),
         approved_eval_digests: [eval_digest("1 + 2")].into(),
         ..HostOptions::default()
     };

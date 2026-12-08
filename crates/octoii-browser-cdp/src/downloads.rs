@@ -10,7 +10,7 @@ use octoii_browser_core::{BrowserError, DownloadArtifact, OriginPolicy, Sanitize
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
-use crate::{host::HostTab, pipe::Pipe, process::ensure_private_directory};
+use crate::{HostOptions, host::HostTab, pipe::Pipe, process::ensure_private_directory};
 
 const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
 
@@ -61,11 +61,12 @@ impl Downloads {
         Ok(directory)
     }
 
-    pub(crate) fn new(root: &Path, explicit: Option<&Path>) -> Result<Self, BrowserError> {
-        let directory = if let Some(directory) = explicit {
+    pub(crate) fn new(options: &HostOptions) -> Result<Self, BrowserError> {
+        let directory = if let Some(directory) = &options.download_directory {
             Self::explicit_directory(directory)?
         } else {
-            ensure_private_directory(root).map_err(download_io)?;
+            let root = options.data_directory();
+            ensure_private_directory(&root).map_err(download_io)?;
             let root = root.join("downloads");
             ensure_private_directory(&root).map_err(download_io)?;
             tempfile::Builder::new()
@@ -77,7 +78,7 @@ impl Downloads {
         };
         Ok(Self {
             directory,
-            scoped: explicit.is_none(),
+            scoped: options.download_directory.is_none(),
             pending: Mutex::default(),
             frames: Mutex::default(),
         })
@@ -283,14 +284,30 @@ mod tests {
         let directory = root.path().join("downloads");
         std::fs::create_dir(&directory).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(Downloads::new(root.path(), Some(&directory)).is_err());
+        assert!(
+            Downloads::new(&HostOptions {
+                download_directory: Some(directory.clone()),
+                ..HostOptions::default()
+            })
+            .is_err()
+        );
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&directory, &link).unwrap();
-        assert!(Downloads::new(root.path(), Some(&link)).is_err());
+        assert!(
+            Downloads::new(&HostOptions {
+                download_directory: Some(link.clone()),
+                ..HostOptions::default()
+            })
+            .is_err()
+        );
         let existing = directory.join("existing.crdownload");
         std::fs::write(&existing, b"existing file").unwrap();
-        let downloads = Downloads::new(root.path(), Some(&directory)).unwrap();
+        let downloads = Downloads::new(&HostOptions {
+            download_directory: Some(directory.clone()),
+            ..HostOptions::default()
+        })
+        .unwrap();
         assert_eq!(downloads.path(), directory);
         drop(downloads);
         assert!(existing.is_file());

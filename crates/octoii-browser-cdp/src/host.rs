@@ -43,7 +43,7 @@ type Children = Mutex<HashMap<String, VecDeque<oneshot::Receiver<BrowserHandle>>
 #[derive(Debug, Clone)]
 pub struct HostOptions {
     pub profile: ProfileMode,
-    pub data_directory: PathBuf,
+    pub data_directory: Option<PathBuf>,
     pub idle_timeout: Duration,
     pub approved_eval_digests: BTreeSet<String>,
     pub uploads: UploadPolicy,
@@ -58,7 +58,7 @@ impl Default for HostOptions {
     fn default() -> Self {
         Self {
             profile: ProfileMode::Ephemeral,
-            data_directory: data_directory(),
+            data_directory: None,
             idle_timeout: Duration::from_secs(60),
             approved_eval_digests: BTreeSet::new(),
             uploads: UploadPolicy::default(),
@@ -66,6 +66,12 @@ impl Default for HostOptions {
             download_directory: None,
             allow_mac_code_sign_clone: false,
         }
+    }
+}
+
+impl HostOptions {
+    pub(crate) fn data_directory(&self) -> PathBuf {
+        self.data_directory.clone().unwrap_or_else(data_directory)
     }
 }
 
@@ -160,7 +166,10 @@ impl HostBackend {
     /// Returns an error for invalid options or a relative browser path.
     pub fn with_binary(binary: &Path, policy: OriginPolicy, mut options: HostOptions) -> Result<Self, BrowserError> {
         options.profile.validate()?;
-        if !binary.is_absolute() || !options.data_directory.is_absolute() || options.idle_timeout.is_zero() {
+        if !binary.is_absolute()
+            || options.data_directory.as_ref().is_some_and(|path| !path.is_absolute())
+            || options.idle_timeout.is_zero()
+        {
             return Err(BrowserError::PolicyDenied("invalid Host paths or idle timeout".into()));
         }
         let quota = Arc::new(TabQuota::new(options.max_tabs_per_session)?);
@@ -269,7 +278,7 @@ impl HostProcess {
     ) -> Result<Arc<Self>, BrowserError> {
         let egress = EgressProxy::start(policy.clone()).await?;
         let credentials = egress.credentials();
-        let downloads = Downloads::new(&options.data_directory, options.download_directory.as_deref())?;
+        let downloads = Downloads::new(&options)?;
         let (process, reader, writer) = ChromiumProcess::launch(binary, &options, egress.addr())?;
         let (pipe, messages) = Pipe::new(reader, writer);
         let pipe = Arc::new(pipe);
@@ -996,7 +1005,7 @@ mod tests {
             &binary,
             policy,
             HostOptions {
-                data_directory: root.path().into(),
+                data_directory: Some(root.path().into()),
                 max_tabs_per_session: 1,
                 ..HostOptions::default()
             },

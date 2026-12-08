@@ -37,7 +37,7 @@ async fn chromium_rendered_views_apply_scope_and_strip_secrets() {
         &binary,
         policy,
         HostOptions {
-            data_directory: root.path().join("data"),
+            data_directory: Some(root.path().join("data")),
             ..HostOptions::default()
         },
     )

@@ -8,8 +8,12 @@ use std::{
     error::Error,
     ffi::OsString,
     fs::OpenOptions,
+    future::pending,
     io::{self, Read as _},
-    os::unix::fs::OpenOptionsExt,
+    os::{
+        fd::{FromRawFd, OwnedFd, RawFd},
+        unix::fs::OpenOptionsExt,
+    },
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -48,6 +52,9 @@ enum Command {
     Mcp {
         #[arg(long, value_enum, default_value_t = Backend::Auto)]
         backend: Backend,
+        /// Inherit a connected same-UID Unix stream for Host control.
+        #[arg(long, conflicts_with = "control_socket")]
+        control_fd: Option<RawFd>,
         /// Reuse a named isolated Host profile.
         #[arg(long)]
         profile: Option<String>,
@@ -266,16 +273,7 @@ impl Policy {
 }
 
 fn main() -> ExitCode {
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build();
-    let result = match runtime {
-        Ok(runtime) => {
-            let outcome = runtime.block_on(run(env::args_os().collect()));
-            runtime.shutdown_timeout(std::time::Duration::from_millis(100));
-            outcome
-        }
-        Err(error) => Err(error.into()),
-    };
-    match result {
+    match run(env::args_os().collect()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("octoii-browser: {error}");
@@ -284,7 +282,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(arguments: Vec<OsString>) -> CliResult<()> {
+fn run(arguments: Vec<OsString>) -> CliResult<()> {
     if let Some(origin) = arguments.get(1).and_then(|arg| arg.to_str())
         && origin.starts_with("chrome-extension://")
     {
@@ -292,14 +290,56 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
         let upload_dirs = env::var_os("OCTOII_BROWSER_UPLOAD_DIRS");
         let directories: Vec<_> = upload_dirs.as_ref().into_iter().flat_map(env::split_paths).collect();
         let audit_log = env::var_os("OCTOII_BROWSER_AUDIT_LOG").map(PathBuf::from);
-        return native_host(None, OriginPolicy::default(), UploadPolicy::new(&directories)?, 8, audit_log).await;
+        return run_async(native_host(
+            None,
+            OriginPolicy::default(),
+            UploadPolicy::new(&directories)?,
+            8,
+            audit_log,
+        ));
     }
+    let cli = Cli::parse_from(arguments);
+    let control_fd = match &cli.command {
+        Command::Mcp {
+            backend: Backend::User,
+            control_fd: Some(_),
+            ..
+        } => {
+            return Err(BrowserError::PolicyDenied("--control-fd requires Host MCP".into()).into());
+        }
+        Command::Mcp { control_fd: Some(fd), .. } => Some(take_inherited_fd(*fd)?),
+        _ => None,
+    };
+    run_async(run_command(cli, control_fd))
+}
+
+fn take_inherited_fd(fd: RawFd) -> Result<OwnedFd, BrowserError> {
+    // SAFETY: Before runtime startup, fd >= 3 is either an inherited descriptor
+    // or closed. Check before claiming ownership. The bridge sets FD_CLOEXEC
+    // during validation, before any child can be spawned.
+    if fd < 3 || unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        return Err(BrowserError::PolicyDenied(
+            "--control-fd must name an open inherited descriptor above stderr".into(),
+        ));
+    }
+    // SAFETY: The launcher transferred this live descriptor to the CLI.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn run_async(future: impl Future<Output = CliResult<()>>) -> CliResult<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let outcome = runtime.block_on(future);
+    runtime.shutdown_timeout(std::time::Duration::from_millis(100));
+    outcome
+}
+
+async fn run_command(cli: Cli, inherited: Option<OwnedFd>) -> CliResult<()> {
     let Cli {
         socket,
         control_socket,
         json,
         command,
-    } = Cli::parse_from(arguments);
+    } = cli;
     match command {
         Command::Mcp {
             backend,
@@ -311,7 +351,12 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
             allow_mac_code_sign_clone,
             mcp: rpc,
             policy,
+            ..
         } => {
+            let control = match inherited {
+                Some(fd) => Some(McpControl::Inherited(ControlServer::from_fd(fd)?)),
+                None => control_socket.map(McpControl::Path),
+            };
             let (policy, uploads) = policy.resolve()?;
             let mut approved_eval_digests: std::collections::BTreeSet<_> = approved_eval_digests.into_iter().collect();
             for path in approved_eval_files {
@@ -326,7 +371,7 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
                 uploads,
                 ..HostOptions::default()
             };
-            mcp(socket, control_socket, backend, policy, options, rpc.resolve()?).await
+            mcp(socket, control, backend, policy, options, rpc.resolve()?).await
         }
         Command::NativeHost {
             policy,
@@ -369,9 +414,14 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
     }
 }
 
+enum McpControl {
+    Path(PathBuf),
+    Inherited(ControlServer),
+}
+
 async fn mcp(
     socket: Option<PathBuf>,
-    control_socket: Option<PathBuf>,
+    control: Option<McpControl>,
     backend: Backend,
     policy: OriginPolicy,
     options: HostOptions,
@@ -383,6 +433,7 @@ async fn mcp(
         || options.download_directory.is_some()
         || options.max_tabs_per_session != HostOptions::default().max_tabs_per_session
         || options.allow_mac_code_sign_clone
+        || matches!(control, Some(McpControl::Inherited(_)))
         || policy.mode != OriginMode::AllowlistOnly
         || !policy.allowed_origins.is_empty()
         || !policy.allowed_loopback_ports.is_empty()
@@ -406,7 +457,7 @@ async fn mcp(
         Backend::Host | Backend::Auto => None,
     };
     if let Some(client) = user {
-        if control_socket.as_deref().is_some_and(|path| path != client.path()) {
+        if matches!(&control, Some(McpControl::Path(path)) if path != client.path()) {
             return Err(BrowserError::PolicyDenied("use the UserBrowser native host socket for trusted control".into()).into());
         }
         McpServer::new(Arc::new(client), rpc)?
@@ -415,25 +466,41 @@ async fn mcp(
     } else {
         let host = Arc::new(HostBackend::new(policy, options)?.with_audit_sink(rpc.audit_sink.clone()));
         let protocol = McpServer::new(host.clone(), rpc)?;
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let control = if let Some(path) = control_socket {
-            Some(tokio::spawn(
-                ControlServer::bind(&path)?.serve(Arc::new(trusted::HostControl::new(host.clone())), stopped),
-            ))
+        serve_host(protocol, host, control).await?;
+    }
+    Ok(())
+}
+
+async fn serve_host(protocol: McpServer, host: Arc<HostBackend>, control: Option<McpControl>) -> CliResult<()> {
+    let (stdin, eof) = trusted::ObservedStdin::new();
+    let (server, eof) = match control {
+        Some(McpControl::Inherited(server)) => (Some(server), Some(eof)),
+        Some(McpControl::Path(path)) => (Some(ControlServer::bind(&path)?), None),
+        None => (None, None),
+    };
+    let stdin_closed = async {
+        if let Some(eof) = eof {
+            let _ = eof.await;
         } else {
-            None
-        };
-        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let result = tokio::select! {
-            served=protocol.serve(tokio::io::stdin(),tokio::io::stdout())=>served,
-            _=terminate.recv()=>Ok(()),
-        };
-        let _ = stop.send(());
-        if let Some(control) = control {
-            control.await??;
-        } else {
-            host.shutdown().await;
+            pending::<()>().await;
         }
+    };
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let run_mcp = async {
+        tokio::select! {
+            result = protocol.serve(stdin, tokio::io::stdout()) => result,
+            () = stdin_closed => Ok(()),
+            _ = terminate.recv() => Ok(()),
+        }
+    };
+    if let Some(server) = server {
+        server
+            .serve(Arc::new(trusted::HostControl::new(host)), run_mcp)
+            .await?
+            .transpose()?;
+    } else {
+        let result = run_mcp.await;
+        host.shutdown().await;
         result?;
     }
     Ok(())

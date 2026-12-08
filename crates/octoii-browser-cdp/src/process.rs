@@ -36,19 +36,25 @@ pub fn discover_chromium() -> Option<PathBuf> {
         let candidate = PathBuf::from(candidate);
         return executable(&candidate).then_some(candidate);
     }
-    let mac_apps = CHROMIUM_APPS.iter().flat_map(|(app, binary)| {
-        let relative = PathBuf::from(format!("Applications/{app}.app/Contents/MacOS/{binary}"));
-        [
-            Some(Path::new("/").join(&relative)),
-            env::home_dir().map(|home| home.join(relative)),
-        ]
-        .into_iter()
-        .flatten()
-    });
     let path = env::var_os("PATH").unwrap_or_default();
-    let path_entries = env::split_paths(&path)
-        .flat_map(|folder| ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"].map(|name| folder.join(name)));
-    mac_apps.chain(path_entries).find(|path| executable(path))
+    let path_chromium = || {
+        env::split_paths(&path)
+            .flat_map(|folder| ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"].map(|name| folder.join(name)))
+            .find(|path| executable(path))
+    };
+    let mac_app = |root: &Path| {
+        CHROMIUM_APPS
+            .iter()
+            .map(|(app, binary)| root.join(format!("Applications/{app}.app/Contents/MacOS/{binary}")))
+            .find(|path| executable(path))
+    };
+    if cfg!(target_os = "macos") {
+        mac_app(Path::new("/"))
+            .or_else(path_chromium)
+            .or_else(|| mac_app(&env::home_dir()?))
+    } else {
+        path_chromium()
+    }
 }
 
 fn executable(path: &Path) -> bool {
@@ -214,14 +220,14 @@ pub(crate) fn ensure_private_directory(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn data_directory() -> PathBuf {
-    let home = env::home_dir().unwrap_or_else(env::temp_dir);
+    let home = || env::home_dir().unwrap_or_else(env::temp_dir);
     if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/octoii-browser")
+        home().join("Library/Application Support/octoii-browser")
     } else {
         env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| home.join(".local/share"))
+            .unwrap_or_else(|| home().join(".local/share"))
             .join("octoii-browser")
     }
 }
@@ -247,7 +253,7 @@ impl ChromiumProcess {
     ) -> Result<(Self, tokio::fs::File, tokio::fs::File), BrowserError> {
         options.profile.validate()?;
         let root = match &options.profile {
-            ProfileMode::Named(_) => options.data_directory.join("profiles"),
+            ProfileMode::Named(_) => options.data_directory().join("profiles"),
             ProfileMode::Ephemeral => {
                 // SAFETY: geteuid has no arguments and no side effects.
                 let uid = unsafe { libc::geteuid() };

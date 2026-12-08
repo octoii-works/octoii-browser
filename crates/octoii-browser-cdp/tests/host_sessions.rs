@@ -45,7 +45,7 @@ async fn real_chromium_recovers_a_slot_after_open_is_cancelled() {
             &binary,
             policy,
             HostOptions {
-                data_directory: root.path().into(),
+                data_directory: Some(root.path().into()),
                 max_tabs_per_session: 1,
                 ..HostOptions::default()
             },
@@ -103,7 +103,7 @@ async fn real_chromium_enforces_owner_quotas_and_stores_private_downloads() {
         &binary,
         policy,
         HostOptions {
-            data_directory: root.path().into(),
+            data_directory: Some(root.path().into()),
             download_directory: Some(directory.clone()),
             max_tabs_per_session: 2,
             ..HostOptions::default()
@@ -210,7 +210,7 @@ async fn real_chromium_preserves_browser_sessions_and_isolates_contexts() {
     let file = uploads.join("approved.txt");
     std::fs::write(&file, b"synthetic file").unwrap();
     let options = HostOptions {
-        data_directory: root.path().into(),
+        data_directory: Some(root.path().into()),
         uploads: UploadPolicy::new(&[uploads]).unwrap(),
         ..HostOptions::default()
     };

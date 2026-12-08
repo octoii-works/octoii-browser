@@ -1,10 +1,52 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    io,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use octoii_browser_bridge::{ControlEvent, ControlHandler, ControlOutput, ControlReply, ControlRequest, ControlSubscription};
 use octoii_browser_cdp::{HostBackend, webauthn::PasskeyVault};
 use octoii_browser_core::{BoxFuture, BrowserError, BrowserHandle, HandoffState, ScreenshotArtifact};
 use serde_json::json;
-use tokio::sync::broadcast;
+use tokio::{
+    io::{AsyncRead, ReadBuf, Stdin},
+    sync::{broadcast, oneshot},
+};
+
+pub(crate) struct ObservedStdin {
+    input: Stdin,
+    eof: Option<oneshot::Sender<()>>,
+}
+
+impl ObservedStdin {
+    pub(crate) fn new() -> (Self, oneshot::Receiver<()>) {
+        let (eof, closed) = oneshot::channel();
+        (
+            Self {
+                input: tokio::io::stdin(),
+                eof: Some(eof),
+            },
+            closed,
+        )
+    }
+}
+
+impl AsyncRead for ObservedStdin {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let remaining = buffer.remaining();
+        let result = Pin::new(&mut self.input).poll_read(cx, buffer);
+        if matches!(result, Poll::Ready(Ok(())))
+            && remaining != 0
+            && buffer.remaining() == remaining
+            && let Some(eof) = self.eof.take()
+        {
+            let _ = eof.send(());
+        }
+        result
+    }
+}
 
 pub(crate) struct HostControl {
     pub(crate) host: Arc<HostBackend>,
@@ -58,27 +100,7 @@ fn missing_vault() -> BrowserError {
 
 enum Events {
     Handoffs(broadcast::Receiver<(BrowserHandle, HandoffState)>),
-    Screen {
-        receiver: broadcast::Receiver<ScreenshotArtifact>,
-        host: Arc<HostBackend>,
-        handle: BrowserHandle,
-        handoff_id: String,
-    },
-}
-
-impl Drop for Events {
-    fn drop(&mut self) {
-        if let Self::Screen {
-            host, handle, handoff_id, ..
-        } = self
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let (host, handle, handoff_id) = (host.clone(), handle.clone(), handoff_id.clone());
-            runtime.spawn(async move {
-                let _ = host.stop_screencast(&handle, &handoff_id).await;
-            });
-        }
-    }
+    Screen(broadcast::Receiver<ScreenshotArtifact>),
 }
 
 impl ControlSubscription for Events {
@@ -88,7 +110,7 @@ impl ControlSubscription for Events {
                 Self::Handoffs(receiver) => receive(receiver)
                     .await
                     .map(|(handle, state)| ControlEvent::HandoffStateChanged { handle, state }),
-                Self::Screen { receiver, .. } => receive(receiver).await.map(|frame| ControlEvent::ScreencastFrame { frame }),
+                Self::Screen(receiver) => receive(receiver).await.map(|frame| ControlEvent::ScreencastFrame { frame }),
             }
         })
     }
@@ -119,12 +141,7 @@ impl ControlHandler for HostControl {
                     config,
                 } => {
                     let receiver = host.start_screencast(&handle, &handoff_id, config).await?;
-                    return Ok(ControlOutput::Subscribe(Box::new(Events::Screen {
-                        receiver,
-                        host: host.clone(),
-                        handle,
-                        handoff_id,
-                    })));
+                    return Ok(ControlOutput::Subscribe(Box::new(Events::Screen(receiver))));
                 }
                 ControlRequest::ScreencastInput { handle, handoff_id, event } => {
                     host.screencast_input(&handle, &handoff_id, event).await?;

@@ -67,7 +67,11 @@ Use `idempotency_key` with `browser.open` and `browser.act` to coalesce retries.
 
 ## Trusted remote handoff and passkeys
 
-Host accepts an optional `--control-socket <path>`. UserBrowser uses its authenticated Native Messaging socket. The trusted control peer can subscribe to handoff changes, stream a held tab, provide human input, or close a session’s tabs. The Agent continues to see only the handoff state while the tab is held.
+Host accepts `--control-socket <path>` or `--control-fd <fd>` on `mcp`. UserBrowser uses its authenticated Native Messaging socket. The trusted control peer can subscribe to handoff changes, stream a held tab, provide human input, or close a session’s tabs. The Agent continues to see only the handoff state while the tab is held.
+
+For a sandboxed Host, have the launcher create an `AF_UNIX` `SOCK_STREAM` socket pair and pass one connected endpoint to the child. For example, if the launcher hands over fd 9, run `octoii-browser mcp --backend host --control-fd 9`. The launcher keeps the other endpoint and sends all privileged requests and receives all events on that connection. Host requires a peer with the same effective UID, sets close-on-exec, and leaves the control filesystem untouched. EOF on either the control stream or MCP stdin shuts down the session. For a temporary profile, set `TMPDIR` and provide `--download-dir` to keep Host browser storage in the sandbox's scratch area.
+
+The path-based commands below connect to an existing Host listener.
 
 ```sh
 target/release/octoii-browser --control-socket /private/path/browser.sock handoff secret-fill

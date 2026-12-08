@@ -1,5 +1,6 @@
 use std::{
     io,
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -10,13 +11,13 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
-    sync::oneshot,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
 };
 use zeroize::Zeroizing;
 
 use crate::{
-    control_contract::{ControlHandler, ControlOutput, ControlRequest},
+    control_contract::{ControlEvent, ControlHandler, ControlOutput, ControlReply, ControlRequest, ControlSubscription},
     protocol::BridgeMethod,
     socket::{self, BoundSocket, authenticate},
 };
@@ -30,9 +31,18 @@ pub(crate) enum SocketRequest {
     Control { id: u64, request: ControlRequest },
 }
 
+const CONNECTION_LIMIT: usize = 128;
+const REQUEST_LIMIT: usize = 32;
+
 #[derive(Debug)]
 pub struct ControlServer {
-    socket: BoundSocket,
+    transport: Transport,
+}
+
+#[derive(Debug)]
+enum Transport {
+    Listener(BoundSocket),
+    Inherited(UnixStream),
 }
 
 impl ControlServer {
@@ -40,68 +50,203 @@ impl ControlServer {
     /// Returns an error if the authenticated socket cannot be bound.
     pub fn bind(path: &Path) -> Result<Self, BrowserError> {
         Ok(Self {
-            socket: BoundSocket::bind(path)?,
+            transport: Transport::Listener(BoundSocket::bind(path)?),
         })
     }
 
+    /// Take ownership of a connected, same-UID Unix stream in the current Tokio runtime.
+    ///
     /// # Errors
-    /// Returns an I/O error if the socket listener fails.
-    pub async fn serve(self, backend: Arc<dyn ControlHandler>, mut stop: oneshot::Receiver<()>) -> Result<(), BrowserError> {
-        let mut connections = JoinSet::new();
-        let result = loop {
-            tokio::select! {
-                _=&mut stop=>break Ok(()),
-                accepted=self.socket.listener.accept()=>{
-                    let stream=match accepted {Ok((stream,_))=>stream,Err(error)=>break Err(io_error(&error))};
-                    if connections.len()<128 && authenticate(&stream).is_ok() {
-                        let backend=backend.clone();
-                        connections.spawn(async move {
-                            let mut stream=stream;
-                            let request=read::<SocketRequest>(&mut stream).await;
-                            if let Ok(Some(SocketRequest::Control {id,request}))=request {
-                                operate(stream,id,request,backend.as_ref()).await;
-                            }
-                        });
-                    }
-                }
-                _=connections.join_next(),if !connections.is_empty()=>{}
-            }
+    /// Returns an error if the descriptor is unsuitable or cannot be configured safely.
+    pub fn from_fd(fd: OwnedFd) -> Result<Self, BrowserError> {
+        Ok(Self {
+            transport: Transport::Inherited(socket::inherited_stream(fd)?),
+        })
+    }
+
+    /// Serve until the transport ends or the supplied shutdown future completes.
+    /// Returns the shutdown future's result when it completes first.
+    ///
+    /// # Errors
+    /// Returns an I/O or protocol error if the control transport fails.
+    pub async fn serve<T>(mut self, backend: Arc<dyn ControlHandler>, stop: impl Future<Output = T>) -> Result<Option<T>, BrowserError> {
+        let result = tokio::select! {
+            result = self.run(backend.clone()) => result.map(|()| None),
+            value = stop => Ok(Some(value)),
         };
         backend.shutdown().await;
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
         result
+    }
+
+    async fn run(&mut self, backend: Arc<dyn ControlHandler>) -> Result<(), BrowserError> {
+        match &mut self.transport {
+            Transport::Inherited(stream) => Self::serve_fd(stream, backend).await,
+            Transport::Listener(socket) => listen(socket, backend).await,
+        }
+    }
+
+    async fn serve_fd(stream: &mut UnixStream, backend: Arc<dyn ControlHandler>) -> Result<(), BrowserError> {
+        serve_connection(stream, None, backend).await
     }
 }
 
-pub(crate) async fn operate(mut stream: UnixStream, id: u64, request: ControlRequest, backend: &dyn ControlHandler) {
-    let result = backend.execute(request).await;
-    match result {
-        Ok(ControlOutput::Reply(value)) => {
-            let reply = json!({"type":"control_reply","id":id,"ok":true,"result":value});
-            let _ = write(&mut stream, &reply).await;
-        }
-        Err(error) => {
-            let reply = error_reply(id, &error);
-            let _ = write(&mut stream, &reply).await;
-        }
-        Ok(ControlOutput::Subscribe(mut subscription)) => {
-            let reply = json!({"type":"control_reply","id":id,"ok":true,"result":{"subscribed":true}});
-            if write(&mut stream, &reply).await.is_err() {
-                return;
-            }
-            let (mut reader, mut writer) = stream.into_split();
-            loop {
-                tokio::select! {
-                    _=reader.read_u8()=>break,
-                    item=subscription.next()=>{
-                        let Some(event)=item else {break};
-                        if write(&mut writer,&event).await.is_err() {break;}
-                    }
+async fn listen(socket: &BoundSocket, backend: Arc<dyn ControlHandler>) -> Result<(), BrowserError> {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = socket.listener.accept() => {
+                let (mut stream, _) = accepted.map_err(|error| io_error(&error))?;
+                if connections.len() < CONNECTION_LIMIT && authenticate(&stream).is_ok() {
+                    let backend = backend.clone();
+                    connections.spawn(async move { serve_connection(&mut stream, None, backend).await });
                 }
             }
+            _ = connections.join_next(), if !connections.is_empty() => {}
         }
     }
+}
+
+pub(crate) async fn serve_connection(
+    stream: &mut UnixStream,
+    first: Option<(u64, ControlRequest)>,
+    backend: Arc<dyn ControlHandler>,
+) -> Result<(), BrowserError> {
+    let (mut reader, mut writer) = stream.split();
+    let (reliable, replies) = mpsc::channel(REQUEST_LIMIT);
+    let (frames, screencast) = mpsc::channel(1);
+    let outgoing = Outgoing { reliable, frames };
+    let mut tasks = JoinSet::new();
+    let result = tokio::select! {
+        result = receive_requests(&mut reader, first, backend, outgoing, &mut tasks) => result,
+        result = send_frames(&mut writer, replies, screencast) => result,
+    };
+    tasks.shutdown().await;
+    result
+}
+
+#[derive(Clone)]
+struct Outgoing {
+    reliable: mpsc::Sender<ReplyFrame>,
+    frames: mpsc::Sender<ControlEvent>,
+}
+
+enum ReplyFrame {
+    Reply { id: u64, value: Value },
+    Event(ControlEvent),
+}
+
+async fn receive_requests(
+    reader: &mut (impl AsyncRead + Unpin),
+    mut first: Option<(u64, ControlRequest)>,
+    backend: Arc<dyn ControlHandler>,
+    outgoing: Outgoing,
+    tasks: &mut JoinSet<()>,
+) -> Result<(), BrowserError> {
+    let requests = Arc::new(Semaphore::new(REQUEST_LIMIT));
+    let subscriptions = Arc::new(Semaphore::new(REQUEST_LIMIT));
+    loop {
+        let (id, request) = match first.take() {
+            Some(first) => first,
+            None => match read(reader).await? {
+                Some(SocketRequest::Control { id, request }) => (id, request),
+                Some(SocketRequest::Request { .. }) => return Err(BrowserError::Protocol("expected a control request".into())),
+                None => return Ok(()),
+            },
+        };
+        while tasks.try_join_next().is_some() {}
+        match requests.clone().try_acquire_owned() {
+            Ok(permit) => {
+                let backend = backend.clone();
+                let outgoing = outgoing.clone();
+                let subscriptions = subscriptions.clone();
+                tasks.spawn(async move {
+                    let result = backend.execute(request).await;
+                    let subscription = outgoing.reply(id, result, subscriptions).await;
+                    drop(permit);
+                    if let Some((mut subscription, _slot)) = subscription {
+                        while let Some(event) = subscription.next().await {
+                            if outgoing.event(event).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            Err(_) => outgoing
+                .reliable
+                .try_send(ReplyFrame::Reply {
+                    id,
+                    value: error_reply(id, &BrowserError::Timeout),
+                })
+                .map_err(|_| BrowserError::Protocol("control reply queue is full".into()))?,
+        }
+    }
+}
+
+impl Outgoing {
+    async fn reply(
+        &self,
+        id: u64,
+        result: ControlReply,
+        subscriptions: Arc<Semaphore>,
+    ) -> Option<(Box<dyn ControlSubscription>, OwnedSemaphorePermit)> {
+        let (value, subscription) = match result {
+            Ok(ControlOutput::Reply(value)) => (ok_reply(id, value), None),
+            Err(error) => (error_reply(id, &error), None),
+            Ok(ControlOutput::Subscribe(subscription)) => match subscriptions.try_acquire_owned() {
+                Ok(slot) => (ok_reply(id, json!({"subscribed":true})), Some((subscription, slot))),
+                Err(_) => (error_reply(id, &BrowserError::Timeout), None),
+            },
+        };
+        self.reliable.send(ReplyFrame::Reply { id, value }).await.ok()?;
+        subscription
+    }
+
+    async fn event(&self, event: ControlEvent) -> Result<(), ()> {
+        if matches!(event, ControlEvent::ScreencastFrame { .. }) {
+            match self.frames.try_send(event) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+            }
+        } else {
+            self.reliable.send(ReplyFrame::Event(event)).await.map_err(|_| ())
+        }
+    }
+}
+
+async fn send_frames(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut replies: mpsc::Receiver<ReplyFrame>,
+    mut frames: mpsc::Receiver<ControlEvent>,
+) -> Result<(), BrowserError> {
+    loop {
+        let encoded = tokio::select! {
+            biased;
+            Some(reply) = replies.recv() => match reply {
+                ReplyFrame::Reply { id, value } => match encode(&value) {
+                    Err(BrowserError::PayloadTooLarge) => encode(&error_reply(id, &BrowserError::PayloadTooLarge))?,
+                    result => result?,
+                },
+                ReplyFrame::Event(event) => encode(&event)?,
+            },
+            Some(frame) = frames.recv() => match encode(&frame) {
+                Err(BrowserError::PayloadTooLarge) => continue,
+                result => result?,
+            },
+            else => return Ok(()),
+        };
+        match write_bytes(writer, &encoded).await {
+            Ok(()) => {}
+            Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => return Ok(()),
+            Err(error) => return Err(io_error(&error)),
+        }
+    }
+}
+
+fn ok_reply(id: u64, value: Value) -> Value {
+    let mut reply = json!({"type":"control_reply","id":id,"ok":true});
+    reply["result"] = value;
+    reply
 }
 
 fn error_reply(id: u64, error: &BrowserError) -> Value {
@@ -114,8 +259,11 @@ fn error_reply(id: u64, error: &BrowserError) -> Value {
 
 pub(crate) async fn read<T: DeserializeOwned>(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<T>, BrowserError> {
     let mut header = [0; 4];
-    if reader.read(&mut header[..1]).await.map_err(|error| io_error(&error))? == 0 {
-        return Ok(None);
+    match reader.read(&mut header[..1]).await {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => return Ok(None),
+        Err(error) => return Err(io_error(&error)),
     }
     reader.read_exact(&mut header[1..]).await.map_err(|error| io_error(&error))?;
     let bytes = u32::from_le_bytes(header) as usize;
@@ -129,19 +277,19 @@ pub(crate) async fn read<T: DeserializeOwned>(reader: &mut (impl AsyncRead + Unp
         .map_err(|_| BrowserError::Protocol("invalid control message".into()))
 }
 
-pub(crate) async fn write<T: Serialize>(writer: &mut (impl AsyncWrite + Unpin), value: &T) -> Result<(), BrowserError> {
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, BrowserError> {
     let data = serde_json::to_vec(value).map_err(|_| BrowserError::Protocol("could not encode control reply".into()))?;
-    write_bytes(writer, &data).await
-}
-
-async fn write_bytes(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<(), BrowserError> {
     if data.len() > CONTROL_MAX_FRAME {
         return Err(BrowserError::PayloadTooLarge);
     }
-    let length = u32::try_from(data.len()).map_err(|_| BrowserError::PayloadTooLarge)?;
-    writer.write_all(&length.to_le_bytes()).await.map_err(|error| io_error(&error))?;
-    writer.write_all(data).await.map_err(|error| io_error(&error))?;
-    writer.flush().await.map_err(|error| io_error(&error))
+    Ok(data)
+}
+
+async fn write_bytes(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> io::Result<()> {
+    let length = u32::try_from(data.len()).expect("validated frame size");
+    writer.write_all(&length.to_le_bytes()).await?;
+    writer.write_all(data).await?;
+    writer.flush().await
 }
 
 #[derive(Debug, Clone)]
@@ -165,8 +313,11 @@ impl ControlClient {
         let mut frame = Zeroizing::new(b"{\"type\":\"control\",\"id\":1,\"request\":".to_vec());
         frame.extend_from_slice(request);
         frame.push(b'}');
+        if frame.len() > CONTROL_MAX_FRAME {
+            return Err(BrowserError::PayloadTooLarge);
+        }
         let mut stream = socket::connect(&self.path).await?;
-        write_bytes(&mut stream, &frame).await?;
+        write_bytes(&mut stream, &frame).await.map_err(|error| io_error(&error))?;
         read(&mut stream)
             .await?
             .ok_or_else(|| BrowserError::BackendUnavailable("trusted browser control peer closed".into()))
@@ -179,18 +330,59 @@ fn io_error(error: &io::Error) -> BrowserError {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{ControlEvent, ControlReply, ControlSubscription};
-    use octoii_browser_core::{BoxFuture, BrowserHandle, BrowserLocation, HandoffState};
-    use tokio::sync::broadcast;
+    use std::{
+        collections::BTreeSet,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::{
+                fs::PermissionsExt,
+                net::{UnixDatagram, UnixListener as StdListener, UnixStream as StdStream},
+            },
+        },
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
 
-    struct Fixture(broadcast::Sender<ControlEvent>);
+    use super::*;
+    use octoii_browser_core::{BoxFuture, BrowserHandle, BrowserLocation, HandoffState, ScreenshotArtifact, ScreenshotFormat};
+    use tokio::sync::{broadcast, oneshot};
+    use tokio::time::timeout;
+
+    struct Fixture {
+        handoffs: broadcast::Sender<ControlEvent>,
+        frames: broadcast::Sender<ControlEvent>,
+        operations: mpsc::UnboundedSender<&'static str>,
+        shutdown: AtomicBool,
+    }
+
+    impl Fixture {
+        fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<&'static str>) {
+            let (operations, received) = mpsc::unbounded_channel();
+            (
+                Arc::new(Self {
+                    handoffs: broadcast::channel(4).0,
+                    frames: broadcast::channel(4).0,
+                    operations,
+                    shutdown: AtomicBool::new(false),
+                }),
+                received,
+            )
+        }
+    }
 
     struct Changes(broadcast::Receiver<ControlEvent>);
 
     impl ControlSubscription for Changes {
         fn next(&mut self) -> BoxFuture<'_, Option<ControlEvent>> {
-            Box::pin(async move { self.0.recv().await.ok() })
+            Box::pin(async move {
+                loop {
+                    match self.0.recv().await {
+                        Ok(value) => return Some(value),
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            })
         }
     }
 
@@ -198,9 +390,28 @@ mod tests {
         fn execute(&self, request: ControlRequest) -> BoxFuture<'_, ControlReply> {
             Box::pin(async move {
                 match request {
-                    ControlRequest::SubscribeHandoffs => Ok(ControlOutput::Subscribe(Box::new(Changes(self.0.subscribe())))),
+                    ControlRequest::SubscribeHandoffs => Ok(ControlOutput::Subscribe(Box::new(Changes(self.handoffs.subscribe())))),
                     ControlRequest::CloseSessionTabs { owner_session } => {
+                        let _ = self.operations.send("close");
                         Ok(ControlOutput::Reply(json!({"closed":usize::from(owner_session=="job")})))
+                    }
+                    ControlRequest::ResolveHandoff { handle, .. } => {
+                        self.handoffs
+                            .send(ControlEvent::HandoffStateChanged {
+                                handle,
+                                state: HandoffState::Active,
+                            })
+                            .unwrap();
+                        Ok(ControlOutput::Reply(json!({"resolved":true})))
+                    }
+                    ControlRequest::ScreencastStart { .. } => Ok(ControlOutput::Subscribe(Box::new(Changes(self.frames.subscribe())))),
+                    ControlRequest::ScreencastInput { .. } => {
+                        let _ = self.operations.send("input");
+                        Ok(ControlOutput::Reply(Value::Null))
+                    }
+                    ControlRequest::ScreencastStop { .. } => {
+                        let _ = self.operations.send("stop");
+                        Ok(ControlOutput::Reply(Value::Null))
                     }
                     _ => Err(BrowserError::HandoffNotActive),
                 }
@@ -208,19 +419,47 @@ mod tests {
         }
 
         fn shutdown(&self) -> BoxFuture<'_, ()> {
-            Box::pin(async {})
+            Box::pin(async { self.shutdown.store(true, Ordering::Relaxed) })
         }
+    }
+
+    fn handle() -> BrowserHandle {
+        BrowserHandle {
+            id: "fixture".into(),
+            location: BrowserLocation::Host,
+            target_id: "test".into(),
+            created_at_ms: 1,
+            owner_session: None,
+        }
+    }
+
+    async fn send(stream: &mut UnixStream, id: u64, request: Value) {
+        timeout(
+            Duration::from_secs(5),
+            write_bytes(stream, &encode(&json!({"type":"control","id":id,"request":request})).unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    async fn receive(stream: &mut UnixStream) -> Value {
+        timeout(Duration::from_secs(5), read(stream)).await.unwrap().unwrap().unwrap()
     }
 
     #[tokio::test]
     async fn control_socket_rejects_live_replacement_streams_changes_and_unlinks() {
-        let root = tempfile::Builder::new().prefix("ob-").tempdir_in("/tmp").unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("ob-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
         let path = root.path().join("control.sock");
         let first = ControlServer::bind(&path).unwrap();
         assert!(ControlServer::bind(&path).is_err());
-        let (tx, _) = broadcast::channel(4);
+        let (backend, _) = Fixture::new();
         let (stop, stopped) = oneshot::channel();
-        let serving = tokio::spawn(first.serve(Arc::new(Fixture(tx.clone())), stopped));
+        let serving = tokio::spawn(first.serve(backend.clone(), stopped));
         let client = ControlClient::new(path.clone());
         let closed = client
             .request(br#"{"method":"close_session_tabs","params":{"owner_session":"job"}}"#)
@@ -228,29 +467,143 @@ mod tests {
             .unwrap();
         assert_eq!(closed["result"]["closed"], 1);
         let mut stream = socket::connect(&path).await.unwrap();
-        write(
-            &mut stream,
-            &json!({"type":"control","id":8,"request":{"method":"subscribe_handoffs"}}),
-        )
-        .await
-        .unwrap();
+        send(&mut stream, 8, json!({"method":"subscribe_handoffs"})).await;
         let subscribed = read::<Value>(&mut stream).await.unwrap().unwrap();
         assert_eq!(subscribed["result"]["subscribed"], true);
-        tx.send(ControlEvent::HandoffStateChanged {
-            handle: BrowserHandle {
-                id: "fixture".into(),
-                location: BrowserLocation::Host,
-                target_id: "test".into(),
-                created_at_ms: 1,
-                owner_session: None,
-            },
-            state: HandoffState::Active,
-        })
-        .unwrap();
+        backend
+            .handoffs
+            .send(ControlEvent::HandoffStateChanged {
+                handle: handle(),
+                state: HandoffState::Active,
+            })
+            .unwrap();
         let event = read::<Value>(&mut stream).await.unwrap().unwrap();
         assert_eq!(event["event"], "handoff_state_changed");
         stop.send(()).unwrap();
         serving.await.unwrap().unwrap();
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn inherited_stream_multiplexes_replies_and_subscriptions_while_writer_is_blocked() {
+        let (client, server) = StdStream::pair().unwrap();
+        let fd = server.as_raw_fd();
+        let buffer_size: libc::c_int = 4096;
+        // SAFETY: The fd is open and the socket option points to an initialized integer.
+        unsafe {
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, 0), 0);
+            assert_eq!(
+                libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw const buffer_size).cast(), 4),
+                0
+            );
+        }
+        let server = ControlServer::from_fd(server.into()).unwrap();
+        // SAFETY: The server owns this fd throughout these queries.
+        unsafe {
+            assert_eq!(libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+            assert_eq!(libc::fcntl(fd, libc::F_GETFL) & libc::O_NONBLOCK, libc::O_NONBLOCK);
+        }
+        client.set_nonblocking(true).unwrap();
+        let mut client = UnixStream::from_std(client).unwrap();
+        let (backend, mut operations) = Fixture::new();
+        let serving = tokio::spawn(server.serve(backend.clone(), std::future::pending::<()>()));
+        send(&mut client, 1, json!({"method":"subscribe_handoffs"})).await;
+        assert_eq!(receive(&mut client).await, ok_reply(1, json!({"subscribed":true})));
+        send(&mut client, 2, json!({"method":"screencast_start","params":{
+            "handle":handle(),"handoff_id":"fixture","config":{"format":{"format":"jpeg","quality":75},"max_width":480,"max_height":480,"every_nth_frame":1}
+        }})).await;
+        assert_eq!(receive(&mut client).await, ok_reply(2, json!({"subscribed":true})));
+        exercise_backpressure(&mut client, &backend, &mut operations).await;
+        drop(client);
+        assert_eq!(timeout(Duration::from_secs(5), serving).await.unwrap().unwrap().unwrap(), None);
+        assert!(backend.shutdown.load(Ordering::Relaxed));
+        assert_eq!(backend.handoffs.receiver_count(), 0);
+        assert_eq!(backend.frames.receiver_count(), 0);
+    }
+
+    async fn exercise_backpressure(client: &mut UnixStream, backend: &Fixture, operations: &mut mpsc::UnboundedReceiver<&'static str>) {
+        let frame = ControlEvent::ScreencastFrame {
+            frame: ScreenshotArtifact {
+                format: ScreenshotFormat::Jpeg { quality: 75 },
+                mime_type: "image/jpeg".into(),
+                width: 480,
+                height: 480,
+                image_bytes: vec![1; 256 * 1024],
+                blake3_hex: String::new(),
+            },
+        };
+        backend.frames.send(frame.clone()).unwrap();
+        let bytes = timeout(Duration::from_secs(5), client.read_u32_le()).await.unwrap().unwrap();
+        for _ in 0..16 {
+            backend.frames.send(frame.clone()).unwrap();
+        }
+        send(client, 3, json!({"method":"screencast_input","params":{"handle":handle(),"handoff_id":"fixture","event":{"kind":"insert_text","data":"fixture"}}})).await;
+        send(
+            client,
+            4,
+            json!({"method":"screencast_stop","params":{"handle":handle(),"handoff_id":"fixture"}}),
+        )
+        .await;
+        for id in 5..=6 {
+            send(client, id, json!({"method":"close_session_tabs","params":{"owner_session":"job"}})).await;
+        }
+        send(
+            client,
+            7,
+            json!({"method":"resolve_handoff","params":{"handle":handle(),"handoff_id":"fixture","resolution":"continue"}}),
+        )
+        .await;
+        let mut executed = Vec::new();
+        for _ in 0..4 {
+            executed.push(timeout(Duration::from_secs(5), operations.recv()).await.unwrap().unwrap());
+        }
+        executed.sort_unstable();
+        assert_eq!(executed, ["close", "close", "input", "stop"]);
+        let mut packet = vec![0; bytes as usize];
+        timeout(Duration::from_secs(5), client.read_exact(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&packet).unwrap()["event"], "screencast_frame");
+        let mut replies = BTreeSet::new();
+        let mut saw_handoff = false;
+        let mut extra_frames = 0;
+        while replies.len() < 5 || !saw_handoff {
+            let message = receive(client).await;
+            match message["event"].as_str() {
+                Some("handoff_state_changed") => saw_handoff = true,
+                Some("screencast_frame") => extra_frames += 1,
+                event => {
+                    assert_eq!(event, None);
+                    assert_eq!(message["type"], "control_reply");
+                    assert_eq!(message["ok"], true);
+                    assert!(replies.insert(message["id"].as_u64().unwrap()));
+                }
+            }
+        }
+        assert_eq!(replies, (3..=7).collect());
+        assert!(extra_frames < 16);
+    }
+
+    #[tokio::test]
+    async fn inherited_stream_rejects_other_descriptor_types() {
+        let root = tempfile::Builder::new()
+            .prefix("ob-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let file = std::fs::File::create(root.path().join("file")).unwrap();
+        let (pipe, _write) = std::io::pipe().unwrap();
+        let listener = StdListener::bind(root.path().join("listener")).unwrap();
+        let (datagram, _peer) = UnixDatagram::pair().unwrap();
+        // SAFETY: socket creates an owned fd that is transferred once into the array.
+        let unconnected = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(unconnected >= 3);
+        let unconnected = unsafe { OwnedFd::from_raw_fd(unconnected) };
+        let pair = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = std::net::TcpStream::connect(pair.local_addr().unwrap()).unwrap();
+        for invalid in [file.into(), pipe.into(), listener.into(), datagram.into(), unconnected, tcp.into()] {
+            assert!(matches!(ControlServer::from_fd(invalid), Err(BrowserError::PolicyDenied(_))));
+        }
     }
 }

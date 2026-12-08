@@ -36,7 +36,9 @@ MCP exposes `browser.open`, `browser.observe`, `browser.act`, `browser.handoff`,
 
 ## Trusted control
 
-The optional Host socket and the Native Messaging daemon share an authenticated Unix control protocol. Privileged endpoints use a 4 MiB frame limit and bind to host-selected paths. Membership in the trusted same-UID control environment is required. MCP exposes only the six browser tools. Ownership limits apply to agent tabs, including child tabs, and trusted peers can close a session’s tabs as a group.
+Host and the Native Messaging daemon share an authenticated, same-UID Unix control protocol with a 4 MiB frame limit and a four-byte little-endian length prefix. The path-based listener uses `0600`. Inherited Host control takes a connected Unix stream from the launcher, checks the descriptor and peer credentials, and sets close-on-exec and nonblocking mode. This mode has no pathname socket or permission changes. A temporary profile uses `TMPDIR`, and an explicit download directory avoids resolving the default application data directory. MCP exposes only the six browser tools. Trusted peers can close an owner's tabs as a group.
+
+Each connection accepts multiple in-flight requests. Requests and replies are correlated by `id`, and replies may arrive out of order. Subscription replies precede their events. Events share the stream with replies. The writer prioritizes replies and handoff changes between frames and drops excess screencast frames. Inherited control EOF, MCP stdin EOF, and shutdown signals cancel subscriptions and shut down Host Chromium.
 
 A handoff suspends agent actions and metadata reads are limited to its state. The UserBrowser extension detaches by default. A remote action temporarily attaches on the granted origin using a distinct allowlist. The screencast stream retains at most four pending frames per receiver. Release stops streaming and, in UserBrowser, detaches the remote debugger. Secret input is zeroizing and outside agent RPC. Browser output is filtered against bounded secret fingerprints, and Agent screenshots are withheld on a document that received trusted secret input.
 
