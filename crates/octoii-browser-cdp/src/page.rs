@@ -270,11 +270,13 @@ impl Tab {
             url: Sanitizer::sanitize_url(&document.url),
             title: short(&snapshot["title"]),
             epoch: data.epoch,
+            viewport: octoii_browser_core::ViewportMetrics::default(),
             text,
             text_truncated,
             a11y,
             a11y_truncated,
             screenshot,
+            downloads: Vec::new(),
             diagnostics: data.diagnostics(cursor),
             next_diag_cursor: data.seq,
             handoff: None,
@@ -365,6 +367,7 @@ fn build_tree(data: &mut PageData, nodes: &[Value], max: usize) -> (Vec<A11yNode
             focused: property("focused"),
             disabled,
             interactive: !disabled && property("focusable"),
+            in_viewport: false,
             parent_index,
         });
     }

@@ -177,7 +177,7 @@ async fn mock_extension(browser: DuplexStream, mut events: mpsc::Receiver<Bridge
             let result = match method {
                 BridgeMethod::Open => json!({"tab_id":41,"url":url,"group_id":3}),
                 BridgeMethod::HandoffBegin => Value::Null,
-                BridgeMethod::Act => json!({"value":null}),
+                BridgeMethod::Act => json!({"value":null,"spawned_handle":null,"download":null}),
                 BridgeMethod::Close => {
                     closed.send(params["tab_id"].as_i64().unwrap()).await.unwrap();
                     Value::Null

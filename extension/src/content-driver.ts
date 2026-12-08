@@ -117,7 +117,9 @@ export function driveDocument(expectedOrigin: string, command: DriverCommand): D
       state.refs.set(ref, new WeakRef(node));
       parents.set(node, nodes.length);
       const disabled = node.matches(':disabled,[aria-disabled="true"]');
+      const rect = node.getBoundingClientRect();
       nodes.push({
+        in_viewport: rect.left < innerWidth && rect.right > 0 && rect.top < innerHeight && rect.bottom > 0,
         ref_id: ref, role: semantic, name: name(node), value: null,
         description: node.getAttribute("aria-description")?.slice(0, 2_048) ?? null,
         focused: document.activeElement === node, disabled,

@@ -12,6 +12,27 @@ pub enum BrowserLocation {
     UserBrowser,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileMode {
+    #[default]
+    Ephemeral,
+    Named(String),
+}
+
+impl ProfileMode {
+    /// # Errors
+    /// Fails when a profile name is empty, too long or unsuitable as a path component.
+    pub fn validate(&self) -> Result<(), BrowserError> {
+        if let Self::Named(name) = self
+            && (name.is_empty() || name.len() > 64 || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+        {
+            return Err(BrowserError::PolicyDenied("invalid Chrome profile name".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserHandle {
@@ -51,6 +72,27 @@ impl Viewport {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewportMetrics {
+    pub width: u32,
+    pub height: u32,
+    pub scroll_x: i32,
+    pub scroll_y: i32,
+    pub scroll_width: u32,
+    pub scroll_height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadArtifact {
+    pub filename: String,
+    pub mime_type: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub blake3_hex: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OpenRequest {
@@ -63,10 +105,12 @@ pub struct OpenRequest {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
+#[expect(clippy::struct_excessive_bools, reason = "wire fields are independent observations or options")]
 pub struct ObserveRequest {
     pub include_text: bool,
     pub include_a11y: bool,
     pub include_screenshot: bool,
+    pub annotate_screenshot: bool,
     pub diag_cursor: Option<u64>,
     pub max_text_bytes: usize,
     pub max_a11y_nodes: usize,
@@ -79,6 +123,7 @@ impl Default for ObserveRequest {
             include_text: true,
             include_a11y: true,
             include_screenshot: false,
+            annotate_screenshot: false,
             diag_cursor: None,
             max_text_bytes: 32_768,
             max_a11y_nodes: 250,
@@ -94,6 +139,7 @@ impl ObserveRequest {
             max_text_bytes: self.max_text_bytes.min(256_000),
             max_a11y_nodes: self.max_a11y_nodes.min(1_000),
             max_screenshot_bytes: self.max_screenshot_bytes.min(4_194_304),
+            annotate_screenshot: self.include_screenshot && self.annotate_screenshot,
             ..self
         }
     }
@@ -101,6 +147,7 @@ impl ObserveRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(clippy::struct_excessive_bools, reason = "wire fields are independent observations or options")]
 pub struct A11yNode {
     pub ref_id: String,
     pub role: String,
@@ -110,6 +157,7 @@ pub struct A11yNode {
     pub focused: bool,
     pub disabled: bool,
     pub interactive: bool,
+    pub in_viewport: bool,
     pub parent_index: Option<usize>,
 }
 
@@ -212,11 +260,13 @@ pub struct PageView {
     pub url: String,
     pub title: String,
     pub epoch: u64,
+    pub viewport: ViewportMetrics,
     pub text: Option<String>,
     pub text_truncated: bool,
     pub a11y: Vec<A11yNode>,
     pub a11y_truncated: bool,
     pub screenshot: Option<ScreenshotArtifact>,
+    pub downloads: Vec<DownloadArtifact>,
     pub diagnostics: DiagnosticsBatch,
     pub next_diag_cursor: u64,
     pub handoff: Option<HandoffState>,
@@ -295,10 +345,31 @@ pub enum BrowserAction {
         accept: bool,
         prompt_text: Option<String>,
     },
+    Wait {
+        condition: WaitCondition,
+        #[schemars(range(min = 1, max = 30_000))]
+        timeout_ms: Option<u64>,
+    },
     Eval {
         script: String,
         approval_digest: String,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WaitCondition {
+    Text {
+        text: String,
+    },
+    UrlContains {
+        substring: String,
+    },
+    NetworkIdle {
+        #[schemars(range(min = 1, max = 30_000))]
+        quiet_ms: u64,
+    },
+    Load,
 }
 
 const fn one() -> u8 {
@@ -312,6 +383,16 @@ impl BrowserAction {
         match self {
             Self::Eval { script, approval_digest } if eval_digest(script) != *approval_digest => Err(BrowserError::EvalApprovalMismatch),
             Self::Resize { viewport } => viewport.validate(),
+            Self::Wait { timeout_ms: Some(ms), .. } if !(1..=30_000).contains(ms) => {
+                Err(BrowserError::PolicyDenied("wait timeout must be between 1 and 30000 ms".into()))
+            }
+            Self::Wait {
+                condition: WaitCondition::NetworkIdle { quiet_ms },
+                ..
+            } if !(1..=30_000).contains(quiet_ms) => Err(BrowserError::PolicyDenied(
+                "network quiet time must be between 1 and 30000 ms".into(),
+            )),
+
             Self::Click { click_count, .. } if !(1..=3).contains(click_count) => {
                 Err(BrowserError::PolicyDenied("click_count must be in 1..=3".into()))
             }
@@ -324,6 +405,8 @@ impl BrowserAction {
 #[serde(deny_unknown_fields)]
 pub struct ActionResult {
     pub value: Option<Value>,
+    pub spawned_handle: Option<BrowserHandle>,
+    pub download: Option<DownloadArtifact>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -386,6 +469,10 @@ pub enum BrowserError {
     HandleNotFound,
     #[error("element reference is stale")]
     StaleElementRef,
+    #[error("element is obscured: {0}")]
+    ElementObscured(String),
+    #[error("human input required for {0:?}; call browser.handoff")]
+    HandoffRequired(HandoffReason),
     #[error("tab is waiting for the human")]
     HandoffPending,
     #[error("the human reclaimed the tab")]
@@ -407,6 +494,27 @@ pub enum BrowserError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_names_waits_and_screenshot_options_are_bounded() {
+        assert!(ProfileMode::Ephemeral.validate().is_ok());
+        assert!(ProfileMode::Named("team_work-2".into()).validate().is_ok());
+        for name in ["", "..", "../user", "/tmp", "profile 1"] {
+            assert!(ProfileMode::Named(name.into()).validate().is_err());
+        }
+        let action = |quiet_ms, timeout_ms| BrowserAction::Wait {
+            condition: WaitCondition::NetworkIdle { quiet_ms },
+            timeout_ms: Some(timeout_ms),
+        };
+        assert!(action(30_000, 30_000).validate().is_ok());
+        assert!(action(0, 30_000).validate().is_err());
+        assert!(action(1, 30_001).validate().is_err());
+        let observe = ObserveRequest {
+            annotate_screenshot: true,
+            ..ObserveRequest::default()
+        };
+        assert!(!observe.bounded().annotate_screenshot);
+    }
 
     #[test]
     fn eval_approval_is_bound_to_the_exact_script() {

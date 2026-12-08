@@ -31,6 +31,9 @@ impl Tab {
                 self.call("Page.handleJavaScriptDialog", json!({"accept":accept,"promptText":prompt_text}))
                     .await?;
             }
+            BrowserAction::Wait { .. } => {
+                return Err(BrowserError::BackendUnavailable("wait requires the shared CDP engine".into()));
+            }
             action => {
                 let document = self.document(policy).await?;
                 return self.interact(action, &document).await;
@@ -119,7 +122,10 @@ impl Tab {
             BrowserAction::Eval { script, .. } => {
                 let mut value = self.evaluate(document.context, &script).await?;
                 sanitize_value(&mut value);
-                return Ok(ActionResult { value: Some(value) });
+                return Ok(ActionResult {
+                    value: Some(value),
+                    ..ActionResult::default()
+                });
             }
             _ => unreachable!("navigation and browser actions are handled by Tab::act"),
         }

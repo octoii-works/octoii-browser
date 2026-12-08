@@ -27,6 +27,7 @@ export interface ObserveRequest {
   include_text: boolean;
   include_a11y: boolean;
   include_screenshot: boolean;
+  annotate_screenshot: boolean;
   diag_cursor?: number | null;
   max_text_bytes: number;
   max_a11y_nodes: number;
@@ -42,6 +43,7 @@ export interface A11yNode {
   focused: boolean;
   disabled: boolean;
   interactive: boolean;
+  in_viewport: boolean;
   parent_index: number | null;
 }
 

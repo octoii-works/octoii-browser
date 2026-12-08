@@ -1,11 +1,15 @@
 //! Runtime-independent browser contracts and policy.
 
+mod a11y;
+mod cdp_policy;
 mod model;
 mod origin;
 mod sanitize;
 
 use std::{future::Future, pin::Pin};
 
+pub use a11y::{A11yCandidate, compress_a11y};
+pub use cdp_policy::CdpMethodPolicy;
 pub use model::*;
 pub use origin::{OriginMode, OriginPattern, OriginPolicy};
 pub use sanitize::{Sanitizer, eval_digest};

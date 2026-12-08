@@ -83,9 +83,7 @@ impl OriginPolicy {
         if url.as_str() == "about:blank" && self.allow_about_blank {
             return Ok(url);
         }
-        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
-            return Err(denied());
-        }
+        ensure_web_url(&url)?;
         let port = url.port_or_known_default().filter(|port| *port != 0).ok_or_else(denied)?;
         let host = url.host().ok_or_else(denied)?;
         match host {
@@ -104,6 +102,57 @@ impl OriginPolicy {
         } else {
             Err(denied())
         }
+    }
+
+    /// Check an HTTP CONNECT authority. Origin patterns apply by host and port
+    /// because the tunnel does not carry a visible URL scheme.
+    ///
+    /// # Errors
+    /// Returns an error when the authority is invalid or no origin permits it.
+    pub fn check_tunnel_target(&self, host: &str, port: u16) -> Result<Url, BrowserError> {
+        if port == 0 || host.is_empty() || host.chars().any(|ch| ch.is_whitespace() || "/\\@?#%".contains(ch)) {
+            return Err(BrowserError::InvalidUrl);
+        }
+        let bracketed;
+        let host = if host.starts_with('[') || !host.contains(':') {
+            host
+        } else {
+            bracketed = format!("[{host}]");
+            &bracketed
+        };
+        let host = Host::parse(host).map_err(|_| BrowserError::InvalidUrl)?;
+        ["https", "http"]
+            .into_iter()
+            .find_map(|scheme| self.check_url(&format!("{scheme}://{host}:{port}")).ok())
+            .ok_or_else(denied)
+    }
+
+    /// Validate the URL of a tab that the user explicitly lent. The returned
+    /// origin is the only origin the grant covers.
+    ///
+    /// # Errors
+    /// Returns an error for non-web URLs, credential-bearing URLs and forbidden addresses.
+    pub fn check_user_lent_url(&self, raw: &str) -> Result<Url, BrowserError> {
+        let url = Url::parse(raw).map_err(|_| BrowserError::InvalidUrl)?;
+        ensure_web_url(&url)?;
+        match url.host().ok_or_else(denied)? {
+            Host::Ipv4(address) => self.check_user_lent_ips(&[address.into()])?,
+            Host::Ipv6(address) => self.check_user_lent_ips(&[address.into()])?,
+            Host::Domain(host) if matches!(host.trim_end_matches('.'), "metadata.google.internal" | "instance-data") => {
+                return Err(denied());
+            }
+            Host::Domain(_) => {}
+        }
+        Ok(url)
+    }
+
+    /// # Errors
+    /// Rejects empty resolutions and special-use addresses for a lent tab.
+    pub fn check_user_lent_ips(&self, addresses: &[IpAddr]) -> Result<(), BrowserError> {
+        if addresses.is_empty() || addresses.iter().any(|ip| !allowed_lent_ip(ip.to_canonical())) {
+            return Err(denied());
+        }
+        Ok(())
     }
 
     /// # Errors
@@ -134,10 +183,40 @@ impl OriginPolicy {
     /// # Errors
     /// Empty, mixed public/private, and otherwise forbidden DNS responses are denied.
     pub fn check_resolved_ips(&self, url: &Url, addresses: &[IpAddr]) -> Result<(), BrowserError> {
-        if addresses.is_empty() {
+        let first = addresses.first().ok_or_else(denied)?;
+        let is_public = public_ip(first.to_canonical());
+        if addresses.iter().any(|address| public_ip(address.to_canonical()) != is_public) {
             return Err(denied());
         }
         addresses.iter().try_for_each(|address| self.check_resolved_ip(url, *address))
+    }
+}
+
+fn ensure_web_url(url: &Url) -> Result<(), BrowserError> {
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port() == Some(0)
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+fn allowed_lent_ip(address: IpAddr) -> bool {
+    public_ip(address)
+        || address.is_loopback()
+        || match address {
+            IpAddr::V4(ip) => ip.is_private(),
+            IpAddr::V6(ip) => ip.is_unique_local(),
+        }
+}
+
+fn public_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => public_v4(ip),
+        IpAddr::V6(ip) => public_v6(ip),
     }
 }
 
@@ -182,6 +261,49 @@ fn public_v6(address: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_authorities_match_exact_policy_host_and_port() {
+        let mut policy = OriginPolicy::default();
+        policy.allowed_origins.push("https://*.example.com:8443".parse().unwrap());
+        policy.allowed_loopback_ports.insert(5173);
+        assert!(policy.check_tunnel_target("app.example.com", 8443).is_ok());
+        assert!(policy.check_tunnel_target("app.example.com", 443).is_err());
+        assert!(policy.check_tunnel_target("app.example.com/path", 8443).is_err());
+        assert!(policy.check_tunnel_target("bad@app.example.com", 8443).is_err());
+        assert!(policy.check_tunnel_target("::ffff:127.0.0.1", 5173).is_ok());
+        assert!(policy.check_tunnel_target("[fe80::1]", 5173).is_err());
+    }
+
+    #[test]
+    fn lending_authorizes_an_exact_internal_origin_but_never_metadata() {
+        let policy = OriginPolicy::default();
+        for url in [
+            "http://10.0.0.5:8080",
+            "https://localhost",
+            "http://[::ffff:192.168.0.7]",
+            "http://[fd00::1]",
+        ] {
+            assert!(policy.check_user_lent_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "file:///etc/hosts",
+            "chrome://settings",
+            "javascript:alert(1)",
+            "http://169.254.169.254",
+            "http://[fe80::1]",
+            "http://[::ffff:169.254.169.254]",
+            "http://0.0.0.0",
+            "http://[::]",
+            "https://user:pass@localhost",
+            "http://metadata.google.internal",
+        ] {
+            assert!(policy.check_user_lent_url(url).is_err(), "{url}");
+        }
+        assert!(policy.check_user_lent_ips(&["172.16.1.2".parse().unwrap()]).is_ok());
+        assert!(policy.check_user_lent_ips(&[]).is_err());
+        assert!(policy.check_user_lent_ips(&["fe80::1".parse().unwrap()]).is_err());
+    }
 
     #[test]
     fn denies_schemes_and_special_addresses() {
