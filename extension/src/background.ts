@@ -1,9 +1,12 @@
-import { allowedEvents, allowedMethods, eventParams, record } from "./cdp-policy.js";
+import {
+  HANDOFF_SCREENCAST_EVENTS, allowedEvents, allowedMethods, eventParams, handoffMethods, record,
+} from "./cdp-policy.js";
 import { NativeLink } from "./native.js";
 import { showOverlay, type OverlayCommand } from "./overlay.js";
 import {
   BridgeFailure, type BridgeEvent, type CdpCall, type CiteSelection, type Handoff,
-  type Method, type OpenParams, type PopupCommand, type PopupStatus,
+  type Method, type OpenParams, type PopupCommand, type PopupStatus, type RemoteHandoffCall,
+  type RemoteHandoffParams, type ResolveHandoffParams,
 } from "./protocol.js";
 import { GRANTS_KEY, grantedOrigins, httpUrl, permissionPattern, siteOrigin, storedOrigins } from "./site.js";
 
@@ -12,6 +15,14 @@ interface Attachment {
   attached: boolean;
   revision: number;
   frameId?: string;
+}
+
+interface RemoteAttachment {
+  handoff: Handoff;
+  expiry?: ReturnType<typeof setTimeout>;
+  world?: { contextId: number; loader: string };
+  screencasting?: true;
+  objects?: Set<string>;
 }
 
 interface Lease {
@@ -25,6 +36,8 @@ interface Lease {
   detaching?: Promise<void>;
   releasing?: Promise<void>;
   handoff?: Handoff;
+  remote?: RemoteAttachment;
+  resolving?: true;
   overlay?: { kind: "handoff" | "cite"; documentId: string };
 }
 
@@ -65,10 +78,16 @@ chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
   void retire(lease, reason === "target_closed" ? "tab_closed" : "tab_reclaimed").catch(() => {});
 });
 chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, value) => {
-  if (tabId === undefined || sessionId !== undefined || !allowedEvents.has(method)) return;
+  if (tabId === undefined || sessionId !== undefined) return;
   const lease = leases.get(tabId);
   const attachment = lease?.attachment;
-  if (!lease || !attachment?.frameId || lease.revoked || lease.handoff || !lease.published) return;
+  if (!lease || !attachment?.frameId || lease.revoked || !lease.published) return;
+  if (method === HANDOFF_SCREENCAST_EVENTS[0]) {
+    const remote = lease.remote;
+    if (remote?.screencasting) void forwardScreencast(lease, attachment, remote, value).catch(() => {});
+    return;
+  }
+  if (!allowedEvents.has(method)) return;
   const params = record(value);
   const frame = record(params.frame);
   const url = method === "Page.frameNavigated" && !frame.parentId ? frame.url :
@@ -81,7 +100,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, value) => {
     attachment.revision++;
     if (method === "Page.frameNavigated" && typeof frame.id === "string") attachment.frameId = frame.id;
   }
-  void forwardEvent(lease, attachment, method, eventParams(method, params)).catch(() => {});
+  if (!lease.handoff) void forwardEvent(lease, attachment, method, eventParams(method, params)).catch(() => {});
 });
 chrome.permissions.onRemoved.addListener(() => { void syncGrants().catch(() => {}); });
 chrome.runtime.onMessage.addListener((message: unknown, sender, reply) => {
@@ -143,6 +162,19 @@ async function dispatch(method: Method, params: unknown): Promise<unknown> {
     case "cdp.call": return callCdp(lease, params as CdpCall);
     case "handoff.begin":
       await beginHandoff(lease, (params as { state: Handoff }).state);
+      return null;
+    case "handoff.remote_attach":
+      await attachRemote(lease, params as RemoteHandoffParams);
+      return null;
+    case "handoff.remote_detach":
+      remoteHandoff(lease, (params as RemoteHandoffParams).handoff_id);
+      await detachRemote(lease);
+      await checkedTab(lease);
+      return null;
+    case "handoff.remote_call":
+      return callRemote(lease, params as RemoteHandoffCall);
+    case "handoff.resolve":
+      await resolveRemote(lease, params as ResolveHandoffParams);
       return null;
     case "close":
       await close(lease);
@@ -267,8 +299,9 @@ async function checkedTab(lease: Lease): Promise<chrome.tabs.Tab & { url: string
   return tab as chrome.tabs.Tab & { url: string };
 }
 
-async function attach(lease: Lease): Promise<string> {
+async function attach(lease: Lease, remote?: RemoteAttachment): Promise<string> {
   const tab = await checkedTab(lease);
+  if (remote) checkRemote(lease, remote);
   if (tab.pendingUrl || lease.attachment || lease.detaching) throw new BridgeFailure({ code: "stale_element_ref" });
   const target = { tabId: lease.id };
   const attachment: Attachment = { attached: false, revision: 0, started: chrome.debugger.attach(target, "1.3") };
@@ -280,6 +313,7 @@ async function attach(lease: Lease): Promise<string> {
     const document = await frameSnapshot(lease, attachment);
     const verified = await checkedTab(lease);
     sameAttachment(lease, attachment);
+    if (remote) checkRemote(lease, remote);
     if (verified.pendingUrl || httpUrl(verified.url).href !== document.url) {
       throw new BridgeFailure({ code: "stale_element_ref" });
     }
@@ -292,13 +326,18 @@ async function attach(lease: Lease): Promise<string> {
 }
 
 function detach(lease: Lease): Promise<void> {
+  const remote = lease.remote;
+  clearTimeout(remote?.expiry);
+  lease.remote = undefined;
   const attachment = lease.attachment;
   if (!attachment) return lease.detaching ?? Promise.resolve();
   // Invalidate all command and event continuations before asking Chrome to detach.
   lease.attachment = undefined;
   const target = { tabId: lease.id };
-  const detached = attachment.attached ? chrome.debugger.detach(target) :
-    attachment.started.then(() => chrome.debugger.detach(target), () => {});
+  const detachDebugger = () => chrome.debugger.detach(target);
+  const detached = remote?.screencasting ?
+    chrome.debugger.sendCommand(target, "Page.stopScreencast").catch(() => {}).then(detachDebugger) :
+    attachment.attached ? detachDebugger() : attachment.started.then(detachDebugger, () => {});
   lease.detaching = detached.finally(() => { lease.detaching = undefined; });
   return lease.detaching;
 }
@@ -316,7 +355,7 @@ async function frameSnapshot(lease: Lease, attachment: Attachment) {
     throw new BridgeFailure({ code: "policy_denied", detail: "The debugger document is outside its leased origin" });
   }
   const url = httpUrl(frame.url + (typeof frame.urlFragment === "string" ? frame.urlFragment : "")).href;
-  return { id: frame.id, loader: frame.loaderId, url };
+  return { id: frame.id, loader: frame.loaderId, url, result };
 }
 
 async function callCdp(lease: Lease, { command, params }: CdpCall): Promise<object | null> {
@@ -392,6 +431,220 @@ async function forwardEvent(lease: Lease, attachment: Attachment, method: string
   if (!lease.handoff) publish({ kind: "cdp_event", tab_id: lease.id, method, params });
 }
 
+function remoteHandoff(lease: Lease, id: unknown): Handoff {
+  current(lease);
+  const state = lease.handoff;
+  if (!state || state.handoff_id !== id || lease.resolving ||
+      (state.expires_at_ms !== null && state.expires_at_ms <= Date.now())) {
+    throw new BridgeFailure({ code: "handoff_not_active" });
+  }
+  return state;
+}
+
+function checkRemote(lease: Lease, remote: RemoteAttachment): void {
+  if (lease.remote !== remote || remoteHandoff(lease, remote.handoff.handoff_id) !== remote.handoff) {
+    throw new BridgeFailure({ code: "handoff_not_active" });
+  }
+}
+
+function scheduleRemoteExpiry(lease: Lease, remote: RemoteAttachment): void {
+  const deadline = remote.handoff.expires_at_ms;
+  if (lease.remote !== remote || deadline === null) return;
+  const delay = deadline - Date.now();
+  if (delay <= 0) {
+    void detachRemote(lease).catch(() => {});
+  } else {
+    remote.expiry = setTimeout(() => scheduleRemoteExpiry(lease, remote), Math.min(delay, 2_147_483_647));
+  }
+}
+
+async function attachRemote(lease: Lease, { handoff_id }: RemoteHandoffParams): Promise<void> {
+  const handoff = remoteHandoff(lease, handoff_id);
+  if (lease.remote || lease.attachment || lease.detaching) throw new BridgeFailure({ code: "stale_element_ref" });
+  const remote: RemoteAttachment = { handoff };
+  lease.remote = remote;
+  scheduleRemoteExpiry(lease, remote);
+  try {
+    const tab = await checkedTab(lease);
+    if (await native.validate({ scope: "tab", tab_id: lease.id, url: tab.url }) !== lease.origin) {
+      throw new BridgeFailure({ code: "origin_or_rp_mismatch" });
+    }
+    await attach(lease, remote);
+  } catch (error) {
+    if (lease.remote === remote) await detachRemote(lease);
+    throw error;
+  }
+}
+
+async function detachRemote(lease: Lease): Promise<void> {
+  if (!lease.remote) return lease.detaching;
+  await detachForHandoff(lease);
+  await mountBanner(lease).catch(() => {});
+}
+
+async function remoteDocument(lease: Lease, attachment: Attachment, remote: RemoteAttachment) {
+  const revision = attachment.revision;
+  const tab = await checkedTab(lease);
+  const document = await frameSnapshot(lease, attachment);
+  checkRemote(lease, remote);
+  if (tab.pendingUrl || attachment.revision !== revision || document.url !== httpUrl(tab.url).href) {
+    throw new BridgeFailure({ code: "stale_element_ref" });
+  }
+  return document;
+}
+
+function screencastParams(params: Record<string, unknown>) {
+  const { format = "jpeg", quality = 75, maxWidth = 1920, maxHeight = 1920, everyNthFrame = 1 } = params;
+  const inRange = (value: unknown, min: number, max: number) =>
+    typeof value === "number" && Number.isInteger(value) && min <= value && value <= max;
+  if ((format !== "jpeg" && format !== "png") || !inRange(maxWidth, 1, 1920) ||
+      !inRange(maxHeight, 1, 1920) || !inRange(everyNthFrame, 1, 255) ||
+      (format === "jpeg" && !inRange(quality, 30, 90))) {
+    throw new BridgeFailure({ code: "policy_denied", detail: "Invalid screencast configuration" });
+  }
+  return { format, maxWidth, maxHeight, everyNthFrame, ...(format === "jpeg" && { quality }) };
+}
+
+async function callRemote(lease: Lease, { handoff_id, command, params }: RemoteHandoffCall): Promise<object | null> {
+  const handoff = remoteHandoff(lease, handoff_id);
+  const attachment = lease.attachment;
+  const remote = lease.remote;
+  if (!attachment?.frameId || remote?.handoff !== handoff) throw new BridgeFailure({ code: "handoff_not_active" });
+  if (!handoffMethods.has(command)) throw new BridgeFailure({ code: "policy_denied" });
+  if (!params || typeof params !== "object" || Array.isArray(params)) throw new BridgeFailure({ code: "protocol" });
+  if (command === "Page.stopScreencast") {
+    await detachRemote(lease);
+    return null;
+  }
+
+  const target = { tabId: lease.id };
+  if (command === "Page.screencastFrameAck") {
+    if (!remote.screencasting) throw new BridgeFailure({ code: "handoff_not_active" });
+    if (!Number.isSafeInteger(params.sessionId)) throw new BridgeFailure({ code: "protocol" });
+    await checkedTab(lease);
+    checkRemote(lease, remote);
+    await chrome.debugger.sendCommand(target, command, { sessionId: params.sessionId });
+    checkRemote(lease, remote);
+    return null;
+  }
+
+  const before = await remoteDocument(lease, attachment, remote);
+  checkRemote(lease, remote);
+  switch (command) {
+    case "Page.getFrameTree":
+      return before.result;
+    case "Page.startScreencast": {
+      if (remote.screencasting) throw new BridgeFailure({ code: "policy_denied" });
+      const config = screencastParams(params);
+      remote.screencasting = true;
+      try {
+        await chrome.debugger.sendCommand(target, command, config);
+        await remoteDocument(lease, attachment, remote);
+        checkRemote(lease, remote);
+      } catch (error) {
+        if (lease.remote === remote) await detachRemote(lease);
+        throw error;
+      }
+      return null;
+    }
+    case "Page.createIsolatedWorld": {
+      if (params.frameId !== before.id) throw new BridgeFailure({ code: "policy_denied" });
+      const { executionContextId } = record(await chrome.debugger.sendCommand(target, command, {
+        frameId: before.id, worldName: "Octoii Browser Handoff",
+      }));
+      const after = await remoteDocument(lease, attachment, remote);
+      checkRemote(lease, remote);
+      if (after.loader !== before.loader || typeof executionContextId !== "number" ||
+          !Number.isSafeInteger(executionContextId)) throw new BridgeFailure({ code: "stale_element_ref" });
+      remote.world = { contextId: executionContextId, loader: before.loader };
+      return { executionContextId };
+    }
+    case "Runtime.evaluate": {
+      const world = remote.world;
+      if (params.expression !== "location.href" || !world || world.loader !== before.loader ||
+          params.contextId !== world.contextId) throw new BridgeFailure({ code: "policy_denied" });
+      const { result } = record(await chrome.debugger.sendCommand(target, command, {
+        expression: "location.href", contextId: world.contextId, returnByValue: true, timeout: 3000,
+      }));
+      const after = await remoteDocument(lease, attachment, remote);
+      checkRemote(lease, remote);
+      const { value } = record(result);
+      if (after.loader !== before.loader || value !== after.url) throw new BridgeFailure({ code: "stale_element_ref" });
+      return { result: { type: "string", value } };
+    }
+    case "DOM.resolveNode": {
+      const world = remote.world;
+      if (!world || world.loader !== before.loader || params.executionContextId !== world.contextId ||
+          !Number.isSafeInteger(params.backendNodeId)) throw new BridgeFailure({ code: "policy_denied" });
+      const { object } = record(await chrome.debugger.sendCommand(target, command, {
+        backendNodeId: params.backendNodeId, executionContextId: world.contextId, objectGroup: "octoii-action",
+      }));
+      const after = await remoteDocument(lease, attachment, remote);
+      const { objectId } = record(object);
+      if (after.loader !== before.loader || typeof objectId !== "string") throw new BridgeFailure({ code: "stale_element_ref" });
+      remote.objects ??= new Set();
+      remote.objects.add(objectId);
+      return { object: { objectId } };
+    }
+    case "Runtime.callFunctionOn": {
+      const { objectId, functionDeclaration } = params;
+      const focus = "function(){return this.isConnected && this.getRootNode().activeElement === this}";
+      const select = "function(){if(typeof this.select==='function'){this.select()}else if(this.isContentEditable){getSelection().selectAllChildren(this)}else{throw new Error()}}";
+      if (typeof objectId !== "string" || !remote.objects?.has(objectId) ||
+          (functionDeclaration !== focus && functionDeclaration !== select) ||
+          !Array.isArray(params.arguments) || params.arguments.length !== 0) throw new BridgeFailure({ code: "policy_denied" });
+      const response = record(await chrome.debugger.sendCommand(target, command, {
+        objectId, functionDeclaration, arguments: [], returnByValue: true,
+      }));
+      const after = await remoteDocument(lease, attachment, remote);
+      if (after.loader !== before.loader) throw new BridgeFailure({ code: "stale_element_ref" });
+      if (response.exceptionDetails) throw new BridgeFailure({ code: "protocol" });
+      return { result: { value: functionDeclaration === focus ? record(response.result).value === true : null } };
+    }
+    case "Runtime.releaseObject": {
+      if (typeof params.objectId !== "string" || !remote.objects?.delete(params.objectId)) {
+        throw new BridgeFailure({ code: "policy_denied" });
+      }
+      await chrome.debugger.sendCommand(target, command, { objectId: params.objectId });
+      return null;
+    }
+    default:
+      await chrome.debugger.sendCommand(target, command, params);
+      await checkedTab(lease);
+      await frameSnapshot(lease, attachment);
+      checkRemote(lease, remote);
+      return null;
+  }
+}
+
+async function forwardScreencast(
+  lease: Lease, attachment: Attachment, remote: RemoteAttachment, value: unknown,
+): Promise<void> {
+  const { data, metadata, sessionId } = record(value);
+  if (!Number.isSafeInteger(sessionId)) return;
+  // Chrome limits frames in flight through acknowledgments. Drop oversized
+  // frames locally and acknowledge them so they cannot stall the stream.
+  const maxFrameBytes = 2 * 1024 * 1024;
+  try {
+    await remoteDocument(lease, attachment, remote);
+    checkRemote(lease, remote);
+    if (typeof data === "string") {
+      const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+      if (data.length * 3 / 4 - padding <= maxFrameBytes) {
+        publish({
+          kind: "cdp_event", tab_id: lease.id, method: HANDOFF_SCREENCAST_EVENTS[0],
+          params: { data, metadata, sessionId },
+        });
+        return;
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof BridgeFailure) || error.fault.code !== "stale_element_ref") throw error;
+  }
+  checkRemote(lease, remote);
+  await chrome.debugger.sendCommand({ tabId: lease.id }, "Page.screencastFrameAck", { sessionId });
+}
+
 async function inject(lease: Lease, command: OverlayCommand, documentId?: string): Promise<string> {
   const target = documentId ? { tabId: lease.id, documentIds: [documentId] } :
     { tabId: lease.id, frameIds: [0] };
@@ -424,15 +677,15 @@ async function clearOverlay(lease: Lease, documentId = lease.overlay?.documentId
 }
 
 async function beginHandoff(lease: Lease, state: Handoff): Promise<void> {
-  if (state?.state !== "waiting_for_human") throw new BridgeFailure({ code: "protocol" });
+  if (state?.state !== "waiting_for_human" || typeof state.handoff_id !== "string" || !state.handoff_id ||
+      typeof state.handle_id !== "string" || !state.handle_id ||
+      (state.expires_at_ms !== null && !Number.isSafeInteger(state.expires_at_ms))) {
+    throw new BridgeFailure({ code: "protocol" });
+  }
+  if (state.origin !== lease.origin) throw new BridgeFailure({ code: "origin_or_rp_mismatch" });
   active(lease);
   lease.handoff = state;
-  try {
-    await detach(lease);
-  } catch (error) {
-    await retire(lease, "tab_reclaimed");
-    throw error;
-  }
+  await detachForHandoff(lease);
   current(lease);
   await clearOverlay(lease);
   current(lease);
@@ -449,22 +702,38 @@ function waitingHandoff(lease: Lease, id?: string): Handoff {
   return state;
 }
 
-async function continueHandoff(lease: Lease, id?: string): Promise<void> {
-  const state = waitingHandoff(lease, id);
-  const tab = await checkedTab(lease);
-  if (await native.validate({ scope: "tab", tab_id: lease.id, url: tab.url }) !== lease.origin) {
-    throw new BridgeFailure({ code: "policy_denied" });
-  }
-  if (lease.handoff !== state) throw new BridgeFailure({ code: "handoff_reclaimed" });
-  const url = await attach(lease);
+async function detachForHandoff(lease: Lease): Promise<void> {
   try {
-    native.event({ kind: "handoff_resolved", tab_id: lease.id, handoff_id: state.handoff_id, resolution: "continue", url });
-  } catch (error) {
     await detach(lease);
+  } catch (error) {
+    await retire(lease, "tab_reclaimed");
     throw error;
   }
-  lease.handoff = undefined;
-  await clearOverlay(lease);
+}
+
+async function continueHandoff(lease: Lease, id?: string): Promise<void> {
+  const state = waitingHandoff(lease, id);
+  if (lease.resolving) throw new BridgeFailure({ code: "handoff_reclaimed" });
+  lease.resolving = true;
+  try {
+    await detachForHandoff(lease);
+    const tab = await checkedTab(lease);
+    if (await native.validate({ scope: "tab", tab_id: lease.id, url: tab.url }) !== lease.origin) {
+      throw new BridgeFailure({ code: "policy_denied" });
+    }
+    const url = await attach(lease);
+    try {
+      native.event({ kind: "handoff_resolved", tab_id: lease.id, handoff_id: state.handoff_id, resolution: "continue", url });
+    } catch (error) {
+      await detachForHandoff(lease);
+      throw error;
+    }
+    lease.handoff = undefined;
+    await clearOverlay(lease);
+  } finally {
+    lease.resolving = undefined;
+    if (lease.handoff) await mountBanner(lease).catch(() => {});
+  }
 }
 
 async function reclaim(lease: Lease, id?: string): Promise<void> {
@@ -473,13 +742,21 @@ async function reclaim(lease: Lease, id?: string): Promise<void> {
     return;
   }
   const state = waitingHandoff(lease, id);
-  const released = release(lease);
   try {
+    await release(lease);
+  } finally {
     publish({
       kind: "handoff_resolved", tab_id: lease.id, handoff_id: state.handoff_id, resolution: "reclaim", url: null,
     });
-  } finally {
-    await released;
+  }
+}
+
+async function resolveRemote(lease: Lease, { handoff_id, resolution }: ResolveHandoffParams): Promise<void> {
+  remoteHandoff(lease, handoff_id);
+  switch (resolution) {
+    case "continue": return continueHandoff(lease, handoff_id);
+    case "reclaim": return reclaim(lease, handoff_id);
+    default: throw new BridgeFailure({ code: "protocol" });
   }
 }
 
@@ -547,7 +824,7 @@ function release(lease: Lease): Promise<void> {
 
 async function disconnect(): Promise<void> {
   generation++;
-  await Promise.allSettled([...leases.values()].filter((lease) => !lease.revoked).map((lease) =>
+  await Promise.allSettled([...leases.values()].map((lease) => lease.revoked ? lease.releasing :
     lease.kind === "agent" && !lease.handoff && lease.published ? close(lease) : release(lease)));
   groups.clear();
 }

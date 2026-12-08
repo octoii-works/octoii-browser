@@ -4,7 +4,7 @@ use std::{
 };
 
 use futures_util::{StreamExt as _, stream};
-use octoii_browser_core::{A11yCandidate, A11yNode, BrowserError, ObserveRequest, Sanitizer, SelectOptions, compress_a11y, render_compact};
+use octoii_browser_core::{A11yCandidate, A11yNode, BrowserError, ObserveRequest, SelectOptions, compress_a11y, render_compact};
 use serde_json::{Value, json};
 
 use crate::page::{CdpPage, CdpTransport, Document, ElementRef, runtime_result};
@@ -147,7 +147,14 @@ impl<T: CdpTransport> CdpPage<T> {
             if measured["sensitive"] != false {
                 node.value = None;
             }
-            node.options = serde_json::from_value::<SelectOptions>(measured["options"].clone()).ok();
+            node.options = serde_json::from_value::<SelectOptions>(measured["options"].clone())
+                .ok()
+                .map(|mut options| {
+                    for label in &mut options.labels {
+                        *label = self.redact_text(label);
+                    }
+                    options
+                });
         }
         let tree = render_compact(&nodes, request.view, request.max_nodes, request.max_content_bytes);
         let observed: HashSet<_> = tree.references.iter().map(String::as_str).collect();
@@ -269,7 +276,7 @@ impl<T: CdpTransport> CdpPage<T> {
             .collect();
         for entry in ax {
             let index = nodes.len();
-            let mut candidate = candidate(entry, &indices);
+            let mut candidate = candidate(entry, &indices, |text| self.clean_text(text, 2_048));
             let reference = if candidate.node.interactive {
                 format!("e{}-{}", document.epoch, index + 1)
             } else {
@@ -292,8 +299,8 @@ impl<T: CdpTransport> CdpPage<T> {
     }
 }
 
-fn candidate(entry: &Value, indices: &HashMap<&str, usize>) -> A11yCandidate {
-    let clean = |value: &Value| value.as_str().map(|text| Sanitizer::sanitize_text(text, 2_048).0);
+fn candidate(entry: &Value, indices: &HashMap<&str, usize>, clean_text: impl Fn(&str) -> String) -> A11yCandidate {
+    let clean = |value: &Value| value.as_str().map(&clean_text);
     let property = |name: &str| {
         entry["properties"]
             .as_array()

@@ -66,6 +66,10 @@ async fn extension_and_rust_share_protocol_constants_and_wire_names() {
         BridgeMethod::List,
         BridgeMethod::ValidateUrl,
         BridgeMethod::CdpCall,
+        BridgeMethod::HandoffRemoteAttach,
+        BridgeMethod::HandoffRemoteDetach,
+        BridgeMethod::HandoffRemoteCall,
+        BridgeMethod::HandoffResolve,
     ];
     assert_eq!(wire["methods"], json!(methods));
     let events = sample_events();
@@ -172,6 +176,8 @@ fn extension_cdp_methods_and_events_match_rust_exactly() {
         ("METHODS", CdpMethodPolicy::METHODS),
         ("DENIED_METHODS", CdpMethodPolicy::DENIED_METHODS),
         ("EVENTS", CdpMethodPolicy::EVENTS),
+        ("HANDOFF_SCREENCAST_METHODS", CdpMethodPolicy::HANDOFF_SCREENCAST_METHODS),
+        ("HANDOFF_SCREENCAST_EVENTS", CdpMethodPolicy::HANDOFF_SCREENCAST_EVENTS),
     ] {
         let marker = format!("export const {constant} = ");
         let literal = source.split_once(&marker).unwrap().1.split_once(" as const;").unwrap().0;

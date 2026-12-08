@@ -5,7 +5,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const EXTENSION_MAX_FRAME: usize = 1_048_576;
 pub const BRIDGE_MAX_FRAME: usize = 8_388_608;
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +24,14 @@ pub enum BridgeMethod {
     ValidateUrl,
     #[serde(rename = "cdp.call")]
     CdpCall,
+    #[serde(rename = "handoff.remote_attach")]
+    HandoffRemoteAttach,
+    #[serde(rename = "handoff.remote_detach")]
+    HandoffRemoteDetach,
+    #[serde(rename = "handoff.remote_call")]
+    HandoffRemoteCall,
+    #[serde(rename = "handoff.resolve")]
+    HandoffResolve,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -790,6 +790,7 @@ dependencies = [
 name = "octoii-browser-bridge"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "getrandom 0.4.4",
  "libc",
  "octoii-browser-cdp",
@@ -799,6 +800,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -835,6 +837,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

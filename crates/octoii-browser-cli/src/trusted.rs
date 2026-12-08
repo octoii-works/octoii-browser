@@ -1,0 +1,133 @@
+use std::{path::PathBuf, sync::Arc};
+
+use octoii_browser_bridge::{ControlEvent, ControlHandler, ControlOutput, ControlReply, ControlRequest, ControlSubscription};
+use octoii_browser_cdp::HostBackend;
+use octoii_browser_core::{BoxFuture, BrowserError, BrowserHandle, HandoffState, ScreenshotArtifact};
+use serde_json::json;
+use tokio::sync::broadcast;
+
+pub(crate) struct HostControl(pub(crate) Arc<HostBackend>);
+
+enum Events {
+    Handoffs(broadcast::Receiver<(BrowserHandle, HandoffState)>),
+    Screen {
+        receiver: broadcast::Receiver<ScreenshotArtifact>,
+        host: Arc<HostBackend>,
+        handle: BrowserHandle,
+        handoff_id: String,
+    },
+}
+
+impl Drop for Events {
+    fn drop(&mut self) {
+        if let Self::Screen {
+            host, handle, handoff_id, ..
+        } = self
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let (host, handle, handoff_id) = (host.clone(), handle.clone(), handoff_id.clone());
+            runtime.spawn(async move {
+                let _ = host.stop_screencast(&handle, &handoff_id).await;
+            });
+        }
+    }
+}
+
+impl ControlSubscription for Events {
+    fn next(&mut self) -> BoxFuture<'_, Option<ControlEvent>> {
+        Box::pin(async move {
+            match self {
+                Self::Handoffs(receiver) => receive(receiver)
+                    .await
+                    .map(|(handle, state)| ControlEvent::HandoffStateChanged { handle, state }),
+                Self::Screen { receiver, .. } => receive(receiver).await.map(|frame| ControlEvent::ScreencastFrame { frame }),
+            }
+        })
+    }
+}
+
+async fn receive<T: Clone>(receiver: &mut broadcast::Receiver<T>) -> Option<T> {
+    loop {
+        match receiver.recv().await {
+            Ok(value) => return Some(value),
+            Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
+impl ControlHandler for HostControl {
+    fn execute(&self, request: ControlRequest) -> BoxFuture<'_, ControlReply> {
+        Box::pin(async move {
+            let host = &self.0;
+            let result = match request {
+                ControlRequest::SecretFill(request) => {
+                    host.secret_fill(request).await?;
+                    serde_json::Value::Null
+                }
+                ControlRequest::ScreencastStart {
+                    handle,
+                    handoff_id,
+                    config,
+                } => {
+                    let receiver = host.start_screencast(&handle, &handoff_id, config).await?;
+                    return Ok(ControlOutput::Subscribe(Box::new(Events::Screen {
+                        receiver,
+                        host: host.clone(),
+                        handle,
+                        handoff_id,
+                    })));
+                }
+                ControlRequest::ScreencastInput { handle, handoff_id, event } => {
+                    host.screencast_input(&handle, &handoff_id, event).await?;
+                    serde_json::Value::Null
+                }
+                ControlRequest::ScreencastStop { handle, handoff_id } => {
+                    host.stop_screencast(&handle, &handoff_id).await?;
+                    serde_json::Value::Null
+                }
+                ControlRequest::SubscribeHandoffs => {
+                    return Ok(ControlOutput::Subscribe(Box::new(Events::Handoffs(host.subscribe_handoffs()))));
+                }
+                ControlRequest::ResolveHandoff {
+                    handle,
+                    handoff_id,
+                    resolution,
+                } => {
+                    json!(host.resolve_handoff(&handle, &handoff_id, resolution).await?)
+                }
+                ControlRequest::CloseSessionTabs { owner_session } => json!({"closed":host.close_session_tabs(&owner_session).await?}),
+            };
+            Ok(ControlOutput::Reply(result))
+        })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.0.shutdown())
+    }
+}
+
+pub(crate) async fn fill_from_stdin(socket: PathBuf) -> crate::CliResult<()> {
+    use tokio::io::AsyncReadExt as _;
+    const LIMIT: usize = octoii_browser_bridge::CONTROL_MAX_FRAME;
+    let mut source = zeroize::Zeroizing::new(Vec::new());
+    tokio::io::stdin().take(u64::try_from(LIMIT + 1)?).read_to_end(&mut source).await?;
+    if source.len() > LIMIT {
+        return Err(BrowserError::PayloadTooLarge.into());
+    }
+    let _: octoii_browser_core::SecretFillRequest =
+        serde_json::from_slice(&source).map_err(|_| BrowserError::Protocol("stdin must contain a JSON secret fill request".into()))?;
+    let mut request = zeroize::Zeroizing::new(b"{\"method\":\"secret_fill\",\"params\":".to_vec());
+    request.extend_from_slice(&source);
+    request.push(b'}');
+    let response = octoii_browser_bridge::ControlClient::new(socket).request(&request).await?;
+    if response["ok"] == true {
+        crate::print(json!({"ok":true}), true)
+    } else {
+        let code = serde_json::from_value::<octoii_browser_core::AuditErrorCode>(response["error"]["code"].clone())
+            .ok()
+            .and_then(|code| serde_json::to_value(code).ok());
+        let code = code.as_ref().and_then(serde_json::Value::as_str).unwrap_or("control_failed");
+        Err(BrowserError::Protocol(format!("secret fill rejected ({code})")).into())
+    }
+}

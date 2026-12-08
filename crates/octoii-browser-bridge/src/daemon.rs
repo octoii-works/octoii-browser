@@ -11,8 +11,9 @@ use std::{
 
 use octoii_browser_cdp::{CdpPage, CdpTransport, TabQuota, TabSlot, UploadPolicy};
 use octoii_browser_core::{
-    BoxFuture, BrowserAction, BrowserError, BrowserHandle, BrowserLocation, CdpMethodPolicy, DiagnosticsBatch, HandoffRequest,
-    HandoffResolution, HandoffState, ObserveRequest, OpenRequest, OriginMode, OriginPolicy, PageView, Sanitizer, SessionId,
+    AuditActionKind, AuditSink, BoxFuture, BrowserAction, BrowserError, BrowserHandle, BrowserLocation, CdpMethodPolicy, DiagnosticsBatch,
+    HandoffRequest, HandoffResolution, HandoffState, NoopAuditSink, ObserveRequest, OpenRequest, OriginMode, OriginPolicy, PageView,
+    Sanitizer, SessionId,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -26,6 +27,8 @@ use tokio::{
 use url::{Host, Origin, Url};
 
 use crate::{
+    ControlHandler,
+    control::{self, SocketRequest},
     grants::{OriginGrants, exact_origin},
     lease::{MAX_HANDOFF_SECS, TabLeaseKind, TabLeaseTable, state_id},
     protocol::{
@@ -36,16 +39,25 @@ use crate::{
     socket::{BoundSocket, authenticate},
 };
 
+#[path = "remote.rs"]
+mod remote;
+
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 type Replies = Mutex<HashMap<u64, oneshot::Sender<BridgeFrame>>>;
 
-#[derive(Debug)]
 pub struct BridgeDaemon {
     socket: BoundSocket,
     policy: OriginPolicy,
     grants: OriginGrants,
     uploads: UploadPolicy,
     quota: TabQuota,
+    audit: Arc<dyn AuditSink>,
+}
+
+impl std::fmt::Debug for BridgeDaemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BridgeDaemon").field("socket", &self.socket).finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -61,6 +73,7 @@ struct Session {
     leases: Mutex<TabLeaseTable>,
     quota: TabQuota,
     open_timeout: Notify,
+    human: remote::HandoffBridge,
 }
 
 #[derive(Debug)]
@@ -72,10 +85,24 @@ pub(crate) struct NativeTabTransport {
 impl CdpTransport for NativeTabTransport {
     fn call(&self, method: &'static str, params: Value) -> BoxFuture<'_, Result<Value, BrowserError>> {
         Box::pin(async move {
+            let session = self.session.upgrade().ok_or_else(unavailable)?;
+            let remote = session.leases.lock().expect("tab leases").tab(self.tab_id)?.remote_id.clone();
+            if let Some(handoff_id) = remote {
+                if !remote::is_allowed_remote(method, &params) {
+                    return Err(BrowserError::PolicyDenied(
+                        "CDP command is outside the human handoff allowlist".into(),
+                    ));
+                }
+                return session
+                    .native(
+                        BridgeMethod::HandoffRemoteCall,
+                        json!({"tab_id":self.tab_id,"handoff_id":handoff_id,"command":method,"params":params}),
+                    )
+                    .await;
+            }
             if !CdpMethodPolicy::is_allowed_method(method) {
                 return Err(BrowserError::PolicyDenied("CDP command is outside the tab allowlist".into()));
             }
-            let session = self.session.upgrade().ok_or_else(unavailable)?;
             session
                 .native(
                     BridgeMethod::CdpCall,
@@ -119,7 +146,14 @@ impl BridgeDaemon {
             grants: OriginGrants::default(),
             uploads,
             quota,
+            audit: Arc::new(NoopAuditSink),
         })
+    }
+
+    #[must_use]
+    pub fn with_audit_sink(mut self, audit: Arc<dyn AuditSink>) -> Self {
+        self.audit = audit;
+        self
     }
 
     #[must_use]
@@ -131,7 +165,11 @@ impl BridgeDaemon {
     ///
     /// # Errors
     /// Returns an error for malformed extension messages or failed transport I/O.
-    pub async fn serve(self, reader: impl AsyncRead + Unpin, writer: impl AsyncWrite + Unpin) -> Result<(), BrowserError> {
+    pub async fn serve(
+        self,
+        reader: impl AsyncRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> Result<(), BrowserError> {
         let (requests, outbound) = mpsc::channel(64);
         let (notifications, events) = mpsc::channel(256);
         let session = Arc::new(Session {
@@ -146,15 +184,29 @@ impl BridgeDaemon {
             leases: Mutex::new(TabLeaseTable::default()),
             quota: self.quota,
             open_timeout: Notify::new(),
+            human: remote::HandoffBridge::new(self.audit),
         });
-        tokio::select! {
-            result = native_read(reader, session.clone(), notifications) => result,
-            result = native_events(events, session.clone()) => result,
-            result = native_write(writer, outbound) => result,
-            result = accept_clients(&self.socket, session.clone()) => result,
-            () = expire(session.clone()) => unreachable!("expiry task runs until the connection closes"),
-            () = session.open_timeout.notified() => Err(BrowserError::Timeout),
+        let mut reader = tokio::spawn(native_read(reader, session.clone(), notifications));
+        let mut writer = tokio::spawn(native_write(writer, outbound));
+        let mut events = tokio::spawn(native_events(events, session.clone()));
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|error| crate::protocol::io_error(&error))?;
+        let result = tokio::select! {
+            result=&mut reader=>result.unwrap_or_else(|_|Err(unavailable())),
+            result=&mut writer=>result.unwrap_or_else(|_|Err(unavailable())),
+            result=&mut events=>result.unwrap_or_else(|_|Err(unavailable())),
+            result=accept_clients(&self.socket,session.clone())=>result,
+            ()=expire(session.clone())=>Ok(()),
+            ()=session.open_timeout.notified()=>Err(BrowserError::Timeout),
+            _=sigterm.recv()=>Ok(()),
+        };
+        if !reader.is_finished() && !writer.is_finished() {
+            remote::RemoteControl(session.clone()).shutdown().await;
         }
+        reader.abort();
+        writer.abort();
+        events.abort();
+        result
     }
 }
 
@@ -179,6 +231,8 @@ async fn native_read(
                     && let Some(page) = session.active_page(tab_id)
                 {
                     page.event(&method, &params);
+                } else if CdpMethodPolicy::HANDOFF_SCREENCAST_EVENTS.contains(&method.as_str()) {
+                    session.screencast_event(tab_id, &params);
                 }
             }
             BridgeFrame::Event { event } => {
@@ -240,9 +294,15 @@ async fn accept_clients(socket: &BoundSocket, session: Arc<Session>) -> Result<(
 }
 
 async fn client(mut stream: UnixStream, session: Arc<Session>) {
-    let Ok(Ok(Some(BridgeFrame::Request { id, method, params }))) = timeout(CALL_TIMEOUT, read_frame(&mut stream, BRIDGE_MAX_FRAME)).await
-    else {
+    let Ok(Ok(Some(request))) = timeout(CALL_TIMEOUT, control::read::<SocketRequest>(&mut stream)).await else {
         return;
+    };
+    let (id, method, params) = match request {
+        SocketRequest::Control { id, request } => {
+            control::operate(stream, id, request, &remote::RemoteControl(session)).await;
+            return;
+        }
+        SocketRequest::Request { id, method, params } => (id, method, params),
     };
     let outcome = if method == BridgeMethod::Open {
         let result = match decode(params) {
@@ -258,13 +318,13 @@ async fn client(mut stream: UnixStream, session: Arc<Session>) {
     };
     let reply = BridgeFrame::reply(id, outcome);
     if matches!(
-        write_frame(&mut stream, &reply, BRIDGE_MAX_FRAME).await,
+        write_frame(&mut stream, &reply, crate::CONTROL_MAX_FRAME).await,
         Err(BrowserError::PayloadTooLarge)
     ) {
         let _ = write_frame(
             &mut stream,
             &BridgeFrame::reply(id, Err(BrowserError::PayloadTooLarge)),
-            BRIDGE_MAX_FRAME,
+            crate::CONTROL_MAX_FRAME,
         )
         .await;
     }
@@ -463,6 +523,7 @@ impl Session {
                 .map(|lease| lease.page.clone())
         };
         let Some(page) = page else { return };
+        let _ = self.stop_remote(id, handoff_id).await;
         if matches!(resolution, HandoffResolution::Reclaim) {
             self.revoke(id);
             return;
@@ -471,10 +532,28 @@ impl Session {
             && self.checked_url(url, Scope::Tab(id)).await.is_ok()
             && page.initialize(None).await.is_ok()
         {
+            page.invalidate_references();
             self.leases
                 .lock()
                 .expect("tab leases")
                 .resolve(id, handoff_id, HandoffResolution::Continue);
+            let state = self
+                .leases
+                .lock()
+                .expect("tab leases")
+                .tab(id)
+                .ok()
+                .map(crate::lease::TabLease::state);
+            if let Some(state) = state {
+                self.human.notify(
+                    page.handle().clone(),
+                    state,
+                    octoii_browser_core::AuditActionKind::HandoffResolve,
+                    Some(handoff_id),
+                    None,
+                    &Ok(()),
+                );
+            }
         } else {
             self.release(id).await;
         }
@@ -497,10 +576,40 @@ impl Session {
     }
 
     fn revoke(&self, id: i64) {
-        self.leases.lock().expect("tab leases").revoke(id);
+        let snapshot = {
+            let mut leases = self.leases.lock().expect("tab leases");
+            let snapshot = leases.tab(id).ok().map(|lease| (lease.handle().clone(), lease.state()));
+            leases.revoke(id);
+            snapshot
+        };
+        self.human.drop_screen(id);
+        if let Some((handle, HandoffState::WaitingForHuman { handoff_id, .. })) = snapshot {
+            let state = HandoffState::Reclaimed {
+                handoff_id: handoff_id.clone(),
+                resolved_at_ms: remote::now_ms(),
+            };
+            self.human.notify(
+                handle,
+                state,
+                octoii_browser_core::AuditActionKind::HandoffResolve,
+                Some(&handoff_id),
+                None,
+                &Ok(()),
+            );
+        }
     }
 
     async fn release(&self, id: i64) {
+        let remote = self
+            .leases
+            .lock()
+            .expect("tab leases")
+            .tab(id)
+            .ok()
+            .and_then(|lease| lease.remote_id.clone());
+        if let Some(remote) = remote {
+            let _ = self.stop_remote(id, &remote).await;
+        }
         self.revoke(id);
         let _ = self.native(BridgeMethod::Release, TabParams { tab_id: id }).await;
     }
@@ -517,7 +626,14 @@ impl Session {
                 }
                 encode(self.leases.lock().expect("tab leases").list(owner_session.as_deref()))
             }
-            BridgeMethod::Open | BridgeMethod::Release | BridgeMethod::ValidateUrl | BridgeMethod::CdpCall => Err(bad_message()),
+            BridgeMethod::Open
+            | BridgeMethod::Release
+            | BridgeMethod::ValidateUrl
+            | BridgeMethod::CdpCall
+            | BridgeMethod::HandoffRemoteAttach
+            | BridgeMethod::HandoffRemoteDetach
+            | BridgeMethod::HandoffRemoteCall
+            | BridgeMethod::HandoffResolve => Err(bad_message()),
             BridgeMethod::HandoffWait => self.wait(decode(params)?).await,
             BridgeMethod::Observe => {
                 let HandleRequest { handle, request } = decode(params)?;
@@ -580,8 +696,11 @@ impl Session {
         .await;
         match reply {
             Ok(handle) => {
+                if let Ok(page) = self.page(id) {
+                    self.audit_tab(page.handle(), AuditActionKind::Open, &Ok::<(), BrowserError>(()));
+                }
                 let frame = BridgeFrame::reply(request_id, Ok(handle));
-                if write_frame(stream, &frame, BRIDGE_MAX_FRAME).await.is_err() {
+                if write_frame(stream, &frame, crate::CONTROL_MAX_FRAME).await.is_err() {
                     self.discard_agent_tab(id).await;
                 }
                 Ok(())
@@ -619,27 +738,51 @@ impl Session {
     }
 
     async fn observe(&self, handle: &BrowserHandle, request: ObserveRequest) -> Result<Value, BrowserError> {
-        let (_, page, _operation) = self.operation(handle).await?;
-        let state = self.leases.lock().expect("tab leases").get(handle)?.1.state();
-        if matches!(state, HandoffState::WaitingForHuman { .. }) {
-            return encode(blank_view(handle.clone(), state));
+        let result = async {
+            let (_, page, _operation) = self.operation(handle).await?;
+            let state = self.leases.lock().expect("tab leases").get(handle)?.1.state();
+            if matches!(state, HandoffState::WaitingForHuman { .. }) {
+                return encode(blank_view(handle.clone(), state));
+            }
+            let mut view = page.observe(request).await?;
+            self.active(handle)?;
+            view.handoff = Some(state);
+            encode(view)
         }
-        let mut view = page.observe(request).await?;
-        self.active(handle)?;
-        view.handoff = Some(state);
-        encode(view)
+        .await;
+        self.audit_tab(handle, AuditActionKind::Observe, &result);
+        result
     }
 
     async fn act(&self, handle: &BrowserHandle, action: BrowserAction) -> Result<Value, BrowserError> {
-        let (id, page, _operation) = self.operation(handle).await?;
-        self.active(handle)?;
-        if let BrowserAction::Navigate { url } = &action {
-            self.checked_url(url, Scope::Tab(id)).await?;
+        let kind = AuditActionKind::from(&action);
+        let result = async {
+            let (id, page, _operation) = self.operation(handle).await?;
+            self.active(handle)?;
+            if let BrowserAction::Navigate { url } = &action {
+                self.checked_url(url, Scope::Tab(id)).await?;
+            }
+            let mut result = page.act(action).await?;
+            self.active(handle)?;
+            result.spawned_handle = self.leases.lock().expect("tab leases").take_child(id);
+            encode(result)
         }
-        let mut result = page.act(action).await?;
-        self.active(handle)?;
-        result.spawned_handle = self.leases.lock().expect("tab leases").take_child(id);
-        encode(result)
+        .await;
+        self.audit_tab(handle, kind, &result);
+        result
+    }
+
+    fn audit_tab<T>(&self, handle: &BrowserHandle, kind: AuditActionKind, result: &Result<T, BrowserError>) {
+        let metadata = self
+            .leases
+            .lock()
+            .expect("tab leases")
+            .get(handle)
+            .ok()
+            .map(|(_, lease)| (lease.origin.ascii_serialization(), state_id(&lease.state()).map(str::to_owned)));
+        if let Some((origin, handoff)) = metadata {
+            self.human.record(handle, kind, handoff.as_deref(), Some(&origin), result, None);
+        }
     }
 
     async fn handoff(&self, handle: &BrowserHandle, request: HandoffRequest) -> Result<Value, BrowserError> {
@@ -658,6 +801,14 @@ impl Session {
             self.revoke(tab_id);
             return Err(error);
         }
+        self.human.notify(
+            handle.clone(),
+            state.clone(),
+            octoii_browser_core::AuditActionKind::HandoffBegin,
+            state_id(&state),
+            None,
+            &Ok(()),
+        );
         encode(state)
     }
 
@@ -678,13 +829,26 @@ impl Session {
     }
 
     async fn close(&self, params: HandleParams) -> Result<Value, BrowserError> {
-        let (tab_id, _, _operation) = self.operation(&params.handle).await?;
+        let (id, _, _operation) = self.operation(&params.handle).await?;
         self.active(&params.handle)?;
-        self.close_tab(tab_id).await?;
-        Ok(Value::Null)
+        let origin = self.leases.lock().expect("tab leases").tab(id)?.origin.ascii_serialization();
+        let result = self.close_tab(id).await;
+        self.human
+            .record(&params.handle, AuditActionKind::Close, None, Some(&origin), &result, None);
+        result.map(|()| Value::Null)
     }
 
     async fn close_tab(&self, tab_id: i64) -> Result<(), BrowserError> {
+        let remote = self
+            .leases
+            .lock()
+            .expect("tab leases")
+            .tab(tab_id)
+            .ok()
+            .and_then(|lease| lease.remote_id.clone());
+        if let Some(id) = remote {
+            let _ = self.stop_remote(tab_id, &id).await;
+        }
         self.native(BridgeMethod::Close, TabParams { tab_id }).await?;
         self.revoke(tab_id);
         Ok(())
@@ -695,7 +859,6 @@ impl Session {
         let _ = self.native(BridgeMethod::Close, TabParams { tab_id }).await;
     }
 
-    #[allow(dead_code, reason = "privileged session cleanup will be called by the control server")]
     async fn close_session_tabs(&self, owner_session: &str) -> Result<usize, BrowserError> {
         SessionId::validate(owner_session)?;
         let _cascade = self.quota.cascade(owner_session).await;
@@ -759,8 +922,12 @@ async fn expire(session: Arc<Session>) {
                 })
             };
             if let Some((method, _guard)) = expired {
-                session.revoke(tab_id);
-                let _ = session.native(method, TabParams { tab_id }).await;
+                if method == BridgeMethod::Release {
+                    session.release(tab_id).await;
+                } else {
+                    session.revoke(tab_id);
+                    let _ = session.native(method, TabParams { tab_id }).await;
+                }
             }
         }
     }
@@ -822,6 +989,7 @@ mod tests {
             leases: Mutex::new(TabLeaseTable::default()),
             quota: TabQuota::new(limit).unwrap(),
             open_timeout: Notify::new(),
+            human: remote::HandoffBridge::new(Arc::new(NoopAuditSink)),
         };
         (Arc::new(session), outbound)
     }

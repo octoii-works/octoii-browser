@@ -13,9 +13,7 @@ use tokio::time::timeout;
 
 use crate::{
     lease::MAX_HANDOFF_SECS,
-    protocol::{
-        BRIDGE_MAX_FRAME, BridgeFrame, BridgeMethod, HandleParams, HandleRequest, WaitParams, decode, encode, read_frame, write_frame,
-    },
+    protocol::{BridgeFrame, BridgeMethod, HandleParams, HandleRequest, WaitParams, decode, encode, read_frame, write_frame},
     socket,
 };
 
@@ -46,8 +44,13 @@ impl BridgeClient {
         let params = encode(params)?;
         timeout(duration, async {
             let mut stream = socket::connect(&self.path).await?;
-            write_frame(&mut stream, &BridgeFrame::Request { id: 1, method, params }, BRIDGE_MAX_FRAME).await?;
-            let response = read_frame(&mut stream, BRIDGE_MAX_FRAME).await?.ok_or_else(disconnected)?;
+            write_frame(
+                &mut stream,
+                &BridgeFrame::Request { id: 1, method, params },
+                crate::CONTROL_MAX_FRAME,
+            )
+            .await?;
+            let response = read_frame(&mut stream, crate::CONTROL_MAX_FRAME).await?.ok_or_else(disconnected)?;
             decode(response.into_result(1)?)
         })
         .await

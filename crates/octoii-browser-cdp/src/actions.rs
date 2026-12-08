@@ -10,6 +10,10 @@ impl<T: CdpTransport> CdpPage<T> {
     /// Returns an error for an invalid action, stale reference, or failed browser call.
     pub async fn act(&self, action: BrowserAction) -> Result<ActionResult, BrowserError> {
         let _operation = self.operation.lock().await;
+        self.act_locked(action).await
+    }
+
+    pub(crate) async fn act_locked(&self, action: BrowserAction) -> Result<ActionResult, BrowserError> {
         action.validate()?;
         match action {
             BrowserAction::Navigate { url } => self.navigate(&url).await?,
@@ -69,11 +73,7 @@ impl<T: CdpTransport> CdpPage<T> {
                 self.guard_input(&node).await?;
                 self.call("DOM.focus", json!({"backendNodeId":node.backend_id})).await?;
                 if clear_first {
-                    self.element_function(&node,
-                        "function(){ if (typeof this.select === 'function') { this.select(); } else if (this.isContentEditable) { getSelection().selectAllChildren(this); } else { throw new Error(); } }",
-                        vec![],
-                    ).await?;
-                    self.key("Backspace", 0).await?;
+                    self.clear_focused(&node).await?;
                 }
                 if !text.is_empty() {
                     self.call("Input.insertText", json!({"text":text})).await?;
@@ -122,6 +122,7 @@ impl<T: CdpTransport> CdpPage<T> {
                     return Err(BrowserError::PolicyDenied("page Eval requires an isolated Host tab".into()));
                 }
                 let mut value = self.evaluate(document.context, &script).await?;
+                self.redact_value(&mut value);
                 sanitize_value(&mut value);
                 return Ok(ActionResult {
                     value: Some(value),
@@ -131,6 +132,11 @@ impl<T: CdpTransport> CdpPage<T> {
             _ => unreachable!("navigation and browser actions are handled by Tab::act"),
         }
         Ok(ActionResult::default())
+    }
+
+    pub(crate) async fn clear_focused(&self, node: &ElementRef) -> Result<(), BrowserError> {
+        self.element_function(node, crate::privileged::SELECT_FOCUSED, vec![]).await?;
+        self.key("Backspace", 0).await
     }
 
     async fn history(&self, offset: i64) -> Result<(), BrowserError> {
@@ -263,7 +269,7 @@ impl<T: CdpTransport> CdpPage<T> {
         let _ = self.call("Runtime.releaseObject", json!({"objectId":object})).await;
     }
 
-    async fn key(&self, key: &str, modifiers: u8) -> Result<(), BrowserError> {
+    pub(crate) async fn key(&self, key: &str, modifiers: u8) -> Result<(), BrowserError> {
         let code = match key {
             "Backspace" => 8,
             "Tab" => 9,

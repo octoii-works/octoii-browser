@@ -1,6 +1,7 @@
 //! Unified CLI, MCP and Chromium Native Messaging entry points.
 
 mod setup;
+mod trusted;
 
 use std::{
     env,
@@ -15,7 +16,7 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use octoii_browser_bridge::{BridgeClient, BridgeDaemon, JsonlAuditSink, socket_path};
+use octoii_browser_bridge::{BridgeClient, BridgeDaemon, ControlServer, JsonlAuditSink, socket_path};
 use octoii_browser_cdp::{HostBackend, HostOptions, UploadPolicy, discover_chromium};
 use octoii_browser_core::{
     BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, NoopAuditSink,
@@ -32,6 +33,9 @@ type CliResult<T> = Result<T, Box<dyn Error>>;
 struct Cli {
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
+    /// Authenticated out-of-band Host control socket.
+    #[arg(long, global = true)]
+    control_socket: Option<PathBuf>,
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -65,6 +69,8 @@ enum Command {
     },
     /// Run the Native Messaging host for Chromium.
     NativeHost {
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
         #[arg(long, default_value_t = 8, value_parser = tab_limit)]
         max_tabs_per_session: usize,
         #[command(flatten)]
@@ -98,17 +104,10 @@ enum Command {
         #[arg(value_parser = parse_json::<BrowserAction>)]
         action: BrowserAction,
     },
-    /// Ask the user to take over a tab, or wait for an existing handoff.
+    /// Begin or wait for a handoff, or submit a trusted operation.
     Handoff {
-        handle: String,
-        #[arg(long, value_parser = parse_json::<HandoffReason>, default_value = "\"login\"")]
-        reason: HandoffReason,
-        #[arg(long, default_value = "Please complete this step in your browser.")]
-        instructions: String,
-        #[arg(long)]
-        timeout_secs: Option<u64>,
-        #[arg(long)]
-        wait: Option<String>,
+        #[command(subcommand)]
+        command: HandoffCommand,
     },
     /// Close an agent tab or release a lent tab.
     Close { handle: String },
@@ -119,6 +118,25 @@ enum Command {
     },
     /// Print the BLAKE3 digest of an Eval script for approval.
     EvalDigest { script: String },
+}
+
+#[derive(Subcommand)]
+enum HandoffCommand {
+    Begin {
+        handle: String,
+        #[arg(long,value_parser=parse_json::<HandoffReason>,default_value="\"login\"")]
+        reason: HandoffReason,
+        #[arg(long, default_value = "Please complete this step in your browser.")]
+        instructions: String,
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+    },
+    Wait {
+        handle: String,
+        handoff_id: String,
+    },
+    /// Read a JSON `SecretFillRequest` from stdin on a trusted control connection.
+    SecretFill,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -233,9 +251,17 @@ impl Policy {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run(env::args_os().collect()).await {
+fn main() -> ExitCode {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build();
+    let result = match runtime {
+        Ok(runtime) => {
+            let outcome = runtime.block_on(run(env::args_os().collect()));
+            runtime.shutdown_timeout(std::time::Duration::from_millis(100));
+            outcome
+        }
+        Err(error) => Err(error.into()),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("octoii-browser: {error}");
@@ -251,9 +277,15 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
         setup::verify_chrome_origin(origin)?;
         let upload_dirs = env::var_os("OCTOII_BROWSER_UPLOAD_DIRS");
         let directories: Vec<_> = upload_dirs.as_ref().into_iter().flat_map(env::split_paths).collect();
-        return native_host(None, OriginPolicy::default(), UploadPolicy::new(&directories)?, 8).await;
+        let audit_log = env::var_os("OCTOII_BROWSER_AUDIT_LOG").map(PathBuf::from);
+        return native_host(None, OriginPolicy::default(), UploadPolicy::new(&directories)?, 8, audit_log).await;
     }
-    let Cli { socket, json, command } = Cli::parse_from(arguments);
+    let Cli {
+        socket,
+        control_socket,
+        json,
+        command,
+    } = Cli::parse_from(arguments);
     match command {
         Command::Mcp {
             backend,
@@ -278,14 +310,15 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
                 uploads,
                 ..HostOptions::default()
             };
-            mcp(socket, backend, policy, options, rpc.resolve()?).await
+            mcp(socket, control_socket, backend, policy, options, rpc.resolve()?).await
         }
         Command::NativeHost {
             policy,
             max_tabs_per_session,
+            audit_log,
         } => {
             let (policy, uploads) = policy.resolve()?;
-            native_host(socket, policy, uploads, max_tabs_per_session).await
+            native_host(socket, policy, uploads, max_tabs_per_session, audit_log).await
         }
         Command::Setup(options) => print(setup::register(options)?, json),
         Command::Doctor => doctor(socket, json).await,
@@ -297,11 +330,21 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
                 Ok(())
             }
         }
+        Command::Handoff {
+            command: HandoffCommand::SecretFill,
+        } => trusted::fill_from_stdin(socket_path(control_socket.or(socket))?).await,
         command => direct(BridgeClient::new(socket_path(socket)?), command, json).await,
     }
 }
 
-async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy, options: HostOptions, rpc: McpOptions) -> CliResult<()> {
+async fn mcp(
+    socket: Option<PathBuf>,
+    control_socket: Option<PathBuf>,
+    backend: Backend,
+    policy: OriginPolicy,
+    options: HostOptions,
+    rpc: McpOptions,
+) -> CliResult<()> {
     let host_settings = options.profile != ProfileMode::Ephemeral
         || !options.approved_eval_digests.is_empty()
         || options.uploads.is_enabled()
@@ -330,25 +373,52 @@ async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy, op
         Backend::Host | Backend::Auto => None,
     };
     if let Some(client) = user {
+        if control_socket.as_deref().is_some_and(|path| path != client.path()) {
+            return Err(BrowserError::PolicyDenied("use the UserBrowser native host socket for trusted control".into()).into());
+        }
         McpServer::new(Arc::new(client), rpc)?
             .serve(tokio::io::stdin(), tokio::io::stdout())
             .await?;
     } else {
-        let host = Arc::new(HostBackend::new(policy, options)?);
-        let served = McpServer::new(host.clone(), rpc)?
-            .serve(tokio::io::stdin(), tokio::io::stdout())
-            .await;
-        host.shutdown().await;
-        served?;
+        let host = Arc::new(HostBackend::new(policy, options)?.with_audit_sink(rpc.audit_sink.clone()));
+        let protocol = McpServer::new(host.clone(), rpc)?;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let control = if let Some(path) = control_socket {
+            Some(tokio::spawn(
+                ControlServer::bind(&path)?.serve(Arc::new(trusted::HostControl(host.clone())), stopped),
+            ))
+        } else {
+            None
+        };
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let result = tokio::select! {
+            served=protocol.serve(tokio::io::stdin(),tokio::io::stdout())=>served,
+            _=terminate.recv()=>Ok(()),
+        };
+        let _ = stop.send(());
+        if let Some(control) = control {
+            control.await??;
+        } else {
+            host.shutdown().await;
+        }
+        result?;
     }
     Ok(())
 }
 
-async fn native_host(socket: Option<PathBuf>, policy: OriginPolicy, uploads: UploadPolicy, max_tabs_per_session: usize) -> CliResult<()> {
+async fn native_host(
+    socket: Option<PathBuf>,
+    policy: OriginPolicy,
+    uploads: UploadPolicy,
+    max_tabs_per_session: usize,
+    audit_log: Option<PathBuf>,
+) -> CliResult<()> {
     let socket = socket_path(socket)?;
-    BridgeDaemon::bind(&socket, policy, uploads, max_tabs_per_session)?
-        .serve(tokio::io::stdin(), tokio::io::stdout())
-        .await?;
+    let mut daemon = BridgeDaemon::bind(&socket, policy, uploads, max_tabs_per_session)?;
+    if let Some(path) = audit_log {
+        daemon = daemon.with_audit_sink(Arc::new(JsonlAuditSink::open(path)?));
+    }
+    daemon.serve(tokio::io::stdin(), tokio::io::stdout()).await?;
     Ok(())
 }
 
@@ -397,24 +467,27 @@ async fn direct(backend: BridgeClient, command: Command, json: bool) -> CliResul
             print(backend.act(&handle, action).await?, json)
         }
         Command::Handoff {
-            handle,
-            reason,
-            instructions,
-            timeout_secs,
-            wait,
-        } => {
-            if let Some(handoff_id) = wait {
-                let handle = parse_json::<BrowserHandle>(&handle)?;
-                print(backend.wait_handoff(&handle, &handoff_id).await?, json)
-            } else {
-                let handle = lookup(&backend, &handle).await?;
-                let request = HandoffRequest {
+            command:
+                HandoffCommand::Begin {
+                    handle,
                     reason,
                     instructions,
                     timeout_secs,
-                };
-                print(backend.request_handoff(&handle, request).await?, json)
-            }
+                },
+        } => {
+            let handle = lookup(&backend, &handle).await?;
+            let request = HandoffRequest {
+                reason,
+                instructions,
+                timeout_secs,
+            };
+            print(backend.request_handoff(&handle, request).await?, json)
+        }
+        Command::Handoff {
+            command: HandoffCommand::Wait { handle, handoff_id },
+        } => {
+            let handle = parse_json::<BrowserHandle>(&handle)?;
+            print(backend.wait_handoff(&handle, &handoff_id).await?, json)
         }
         Command::Close { handle } => {
             let handle = lookup(&backend, &handle).await?;

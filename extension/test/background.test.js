@@ -4,7 +4,8 @@ import { test } from "node:test";
 const origin = "https://app.example.com";
 const otherOrigin = "https://other.example.net";
 const state = {
-  state: "waiting_for_human", handoff_id: "one", reason: "login", instructions: "Sign in",
+  state: "waiting_for_human", handoff_id: "one", handle_id: "tab-two", origin,
+  reason: "login", instructions: "Sign in", started_at_ms: Date.now(), expires_at_ms: null,
 };
 
 function event() {
@@ -172,7 +173,7 @@ async function fixture({ grants = [], resolveOrigin = (url) => new URL(url).orig
 
   await import("../dist/background.js?fixture=" + ++fixtureId);
   await tick();
-  assert.deepEqual(events, [{ kind: "extension_hello", version: 2, allowed_origins: grants }]);
+  assert.deepEqual(events, [{ kind: "extension_hello", version: 3, allowed_origins: grants }]);
   assert.deepEqual(attached, new Set());
 
   let serial = 0;
@@ -206,6 +207,7 @@ async function fixture({ grants = [], resolveOrigin = (url) => new URL(url).orig
       if (reason === "target_closed") tabs.delete(id);
       debuggerDetached.fire({ tabId: id }, reason);
     },
+    disconnect() { port.onDisconnect.fire(); },
   };
 }
 
@@ -421,4 +423,191 @@ test("context-bound node handles and cleanup do not repeat the frame tree during
   assert.equal((await f.call("cdp.call", {
     tab_id: 2, command: "DOM.resolveNode", params: { backendNodeId: 1 },
   })).error.code, "policy_denied");
+});
+
+const remote = { tab_id: 2, handoff_id: state.handoff_id };
+const frame = { data: "aW1hZ2U=", metadata: { deviceWidth: 800 }, sessionId: 4 };
+const screencastEvent = "Page.screencastFrame";
+
+function remoteCall(f, command, params = {}) {
+  return f.call("handoff.remote_call", { ...remote, command, params });
+}
+
+async function startRemoteScreen(f) {
+  assert.ok((await f.popup({ kind: "lend", tab_id: 2 })).ok);
+  assert.ok((await f.call("handoff.begin", { tab_id: 2, state })).ok);
+  assert.ok((await f.call("handoff.remote_attach", remote)).ok);
+  assert.ok((await remoteCall(f, "Page.startScreencast")).ok);
+}
+
+function assertStoppedBeforeDetach(f) {
+  const stop = f.operations.findLastIndex(([kind, , method]) => kind === "command" && method === "Page.stopScreencast");
+  const detach = f.operations.findLastIndex(([kind]) => kind === "detach");
+  assert.ok(stop >= 0 && detach > stop);
+}
+
+test("remote screencast and input require explicit access to the matching handoff", async () => {
+  const f = await fixture();
+  assert.ok((await f.popup({ kind: "lend", tab_id: 2 })).ok);
+  for (const method of ["Page.startScreencast", "Page.stopScreencast", "Page.screencastFrameAck"]) {
+    assert.equal((await f.cdp(2, method)).error.code, "policy_denied");
+  }
+  f.debuggerEvent.fire({ tabId: 2 }, screencastEvent, frame);
+  assert.equal((await f.call("handoff.remote_attach", remote)).error.code, "handoff_not_active");
+
+  assert.ok((await f.call("handoff.begin", { tab_id: 2, state })).ok);
+  assert.equal(f.attached.has(2), false);
+  assert.equal((await remoteCall(f, "Page.startScreencast")).error.code, "handoff_not_active");
+  for (const handoff_id of ["stale", undefined]) {
+    assert.equal((await f.call("handoff.remote_attach", { ...remote, handoff_id })).error.code, "handoff_not_active");
+  }
+  f.update(2, { pendingUrl: otherOrigin });
+  assert.equal((await f.call("handoff.remote_attach", remote)).error.code, "policy_denied");
+  delete f.tabs.get(2).pendingUrl;
+  assert.ok((await f.call("handoff.remote_attach", remote)).ok);
+  assert.equal((await f.call("handoff.remote_detach", { ...remote, handoff_id: "stale" })).error.code, "handoff_not_active");
+  assert.equal(f.attached.has(2), true);
+  f.debuggerEvent.fire({ tabId: 2 }, screencastEvent, frame);
+  await tick();
+  assert.equal(f.events.some(({ kind }) => kind === "cdp_event"), false);
+
+  assert.equal((await remoteCall(f, "Page.startScreencast", { maxWidth: 1921 })).error.code, "policy_denied");
+  assert.ok((await remoteCall(f, "Page.startScreencast", { format: "png", maxWidth: 800 })).ok);
+  assert.equal((await f.cdp(2, "Page.startScreencast")).error.code, "handoff_pending");
+  assert.equal((await f.cdp(2, "Input.insertText", { text: "blocked" })).error.code, "handoff_pending");
+  for (const command of ["Page.captureScreenshot", "Network.getCookies", "DOM.getDocument", "Page.navigate"]) {
+    assert.equal((await remoteCall(f, command)).error.code, "policy_denied");
+  }
+  assert.equal((await remoteCall(f, "Runtime.evaluate", { expression: "document.cookie" })).error.code, "policy_denied");
+  assert.equal((await remoteCall(f, "Page.createIsolatedWorld", { frameId: "child" })).error.code, "policy_denied");
+  assert.equal((await remoteCall(f, "Page.getFrameTree")).result.frameTree.frame.id, "2");
+
+  const secret = "unique-remote-input-canary";
+  f.hooks.command = (_tab, command, params) => {
+    if (command === "Page.createIsolatedWorld") {
+      assert.deepEqual(params, { frameId: "2", worldName: "Octoii Browser Handoff" });
+      return { executionContextId: 7 };
+    }
+    if (command === "Runtime.evaluate") {
+      assert.deepEqual(params, { expression: "location.href", contextId: 7, returnByValue: true, timeout: 3000 });
+      return { result: { value: origin + "/account" }, discarded: secret };
+    }
+    return { discarded: secret };
+  };
+  const world = await remoteCall(f, "Page.createIsolatedWorld", { frameId: "2", grantUniveralAccess: true });
+  assert.deepEqual(world.result, { executionContextId: 7 });
+  const location = await remoteCall(f, "Runtime.evaluate", { expression: "location.href", contextId: 7 });
+  assert.deepEqual(location.result, { result: { type: "string", value: origin + "/account" } });
+  for (const [command, params] of [
+    ["DOM.focus", { backendNodeId: 1 }],
+    ["Input.insertText", { text: secret }],
+    ["Input.dispatchKeyEvent", { type: "keyDown", key: "Enter" }],
+    ["Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 }],
+    ["Page.screencastFrameAck", { sessionId: frame.sessionId }],
+  ]) {
+    const reply = await remoteCall(f, command, params);
+    assert.ok(reply.ok, command);
+    assert.equal(reply.result, null);
+    assert.deepEqual(f.operations.findLast(([kind, , method]) => kind === "command" && method === command),
+      ["command", 2, command, params]);
+  }
+
+  f.debuggerEvent.fire({ tabId: 2 }, "Runtime.consoleAPICalled", { args: [secret] });
+  f.debuggerEvent.fire({ tabId: 2 }, "Network.requestWillBeSent", { request: { headers: { Cookie: secret } } });
+  f.debuggerEvent.fire({ tabId: 3 }, screencastEvent, frame);
+  f.debuggerEvent.fire({ tabId: 2, sessionId: "child" }, screencastEvent, frame);
+  f.debuggerEvent.fire({ tabId: 2 }, screencastEvent, { ...frame, data: "a".repeat(2_796_204) });
+  f.debuggerEvent.fire({ tabId: 2 }, screencastEvent, frame);
+  await tick();
+  assert.deepEqual(f.events.filter(({ kind }) => kind === "cdp_event"), [
+    { kind: "cdp_event", tab_id: 2, method: screencastEvent, params: frame },
+  ]);
+  assert.equal(JSON.stringify(f.events).includes(secret), false);
+
+  const stopped = remoteCall(f, "Page.stopScreencast");
+  f.debuggerEvent.fire({ tabId: 2 }, screencastEvent, frame);
+  assert.ok((await stopped).ok);
+  assertStoppedBeforeDetach(f);
+  assert.equal(f.attached.has(2), false);
+  assert.equal((await f.popup({ kind: "status", tab_id: 2 })).result.waiting, true);
+  assert.equal((await remoteCall(f, "Input.insertText", { text: secret })).error.code, "handoff_not_active");
+  assert.ok((await f.call("handoff.remote_detach", remote)).ok);
+  assert.equal(f.events.filter(({ kind }) => kind === "cdp_event").length, 1);
+});
+
+for (const resolution of ["continue", "reclaim"]) {
+  test(`privileged ${resolution} stops the stream before resolving the handoff`, async () => {
+    const f = await fixture();
+    await startRemoteScreen(f);
+    assert.equal((await f.call("handoff.resolve", { ...remote, handoff_id: "stale", resolution })).error.code,
+      "handoff_not_active");
+    assert.ok((await f.call("handoff.resolve", { ...remote, resolution })).ok);
+    assertStoppedBeforeDetach(f);
+    assert.deepEqual(f.events.at(-1), {
+      kind: "handoff_resolved", ...remote, resolution, url: resolution === "continue" ? origin + "/account" : null,
+    });
+    assert.equal(f.tabs.has(2), true);
+    assert.equal(f.attached.has(2), resolution === "continue");
+    f.debuggerEvent.fire({ tabId: 2 }, screencastEvent, frame);
+    await tick();
+    assert.equal(f.events.some(({ kind }) => kind === "cdp_event"), false);
+  });
+}
+
+test("remote detach stops the stream and keeps the original handoff available", async () => {
+  const f = await fixture();
+  await startRemoteScreen(f);
+  f.hooks.command = (_tab, command) => {
+    if (command === "Page.stopScreencast") throw new Error("Chrome already ended the stream");
+  };
+  assert.ok((await f.call("handoff.remote_detach", remote)).ok);
+  assertStoppedBeforeDetach(f);
+  assert.equal(f.attached.has(2), false);
+  assert.equal((await f.popup({ kind: "status", tab_id: 2 })).result.waiting, true);
+});
+
+test("a handoff origin mismatch or expired lease cannot enable remote access", async () => {
+  const f = await fixture();
+  assert.ok((await f.popup({ kind: "lend", tab_id: 2 })).ok);
+  const begin = (state) => f.call("handoff.begin", { tab_id: 2, state });
+  assert.equal((await begin({ ...state, origin: otherOrigin })).error.code, "origin_or_rp_mismatch");
+  assert.equal(f.attached.has(2), true);
+  assert.ok((await begin({ ...state, expires_at_ms: Date.now() - 1 })).ok);
+  assert.equal((await f.call("handoff.remote_attach", remote)).error.code, "handoff_not_active");
+  assert.equal(f.attached.has(2), false);
+});
+
+test("cross-origin navigation and external debugger detach revoke remote access", async () => {
+  const f = await fixture();
+  await startRemoteScreen(f);
+  f.debuggerEvent.fire({ tabId: 2 }, screencastEvent, frame);
+  f.update(2, { pendingUrl: otherOrigin, status: "loading" });
+  await tick();
+  assertStoppedBeforeDetach(f);
+  assert.equal(f.attached.has(2), false);
+  assert.equal(f.events.at(-1).kind, "tab_reclaimed");
+  assert.equal(f.events.some(({ kind }) => kind === "cdp_event"), false);
+
+  delete f.tabs.get(2).pendingUrl;
+  await startRemoteScreen(f);
+  f.debuggerEvent.fire({ tabId: 2 }, screencastEvent, frame);
+  f.externalDetach(2, "canceled_by_user");
+  await tick();
+  assert.equal(f.attached.has(2), false);
+  assert.equal(f.events.at(-1).kind, "tab_reclaimed");
+  assert.equal(f.events.some(({ kind }) => kind === "cdp_event"), false);
+  assert.equal((await remoteCall(f, "Input.insertText", { text: "closed" })).error.code, "tab_not_leased");
+});
+
+test("native disconnect stops the stream and releases the lease", async () => {
+  const f = await fixture();
+  await startRemoteScreen(f);
+  f.debuggerEvent.fire({ tabId: 2 }, screencastEvent, frame);
+  f.disconnect();
+  await tick();
+  assertStoppedBeforeDetach(f);
+  assert.equal(f.attached.has(2), false);
+  assert.equal(f.tabs.has(2), true);
+  assert.equal((await f.popup({ kind: "status", tab_id: 2 })).result.leased, false);
+  assert.equal(f.events.some(({ kind }) => kind === "cdp_event"), false);
 });

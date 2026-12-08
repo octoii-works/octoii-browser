@@ -105,6 +105,116 @@ async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
 }
 
 #[tokio::test]
+async fn privileged_native_handoff_detaches_after_fill_and_streams_only_while_waiting() {
+    let root = tempfile::Builder::new().prefix("ob-").tempdir_in("/tmp").unwrap();
+    let path = root.path().join("bridge.sock");
+    let log = root.path().join("audit.jsonl");
+    let audit = std::sync::Arc::new(octoii_browser_bridge::JsonlAuditSink::open(log.clone()).unwrap());
+    let daemon = BridgeDaemon::bind(&path, OriginPolicy::default(), UploadPolicy::default(), 8)
+        .unwrap()
+        .with_audit_sink(audit);
+    let (native, browser) = duplex(65_536);
+    let (read, write) = split(native);
+    let daemon = tokio::spawn(daemon.serve(read, write));
+    let (send, events) = mpsc::channel(8);
+    let (notices, mut seen) = mpsc::channel(16);
+    let extension = tokio::spawn(mock_extension(browser, events, notices));
+    let agent = BridgeClient::new(path.clone());
+    let control = octoii_browser_bridge::ControlClient::new(path.clone());
+    wait_ready(&agent).await;
+    send.send(FixtureEvent::Lend).await.unwrap();
+    let handle = wait_for_lease(&agent, 9).await;
+    let before = agent.observe(&handle, ObserveRequest::default()).await.unwrap();
+    let content = before.content.unwrap();
+    let reference = content.trim_start().strip_prefix('[').unwrap().split_once(']').unwrap().0;
+    let waiting = agent
+        .request_handoff(
+            &handle,
+            HandoffRequest {
+                reason: HandoffReason::Login,
+                instructions: "human step".into(),
+                timeout_secs: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+    let HandoffState::WaitingForHuman { handoff_id, .. } = waiting else {
+        panic!("handoff missing");
+    };
+    assert_eq!(seen.recv().await, Some(-9));
+    let secret = "RemoteCanary-9B";
+    let fill = json!({"method":"secret_fill","params":{"handle":handle,"handoff_id":handoff_id,
+        "approval_id":"approved:one","operation":{"kind":"inject_and_submit","fields":[{"ref_id":reference,"value":secret,"clear_first":false}]}
+    }});
+    let fill_bytes = serde_json::to_vec(&fill).unwrap();
+    let reply = control.request(&fill_bytes).await.unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(seen.recv().await, Some(9));
+    assert_eq!(seen.recv().await, Some(-9));
+    assert_eq!(
+        control.request(&fill_bytes).await.unwrap()["error"]["code"],
+        "approval_expired_or_replayed"
+    );
+    exercise_remote_stream(&path, &handle, &handoff_id, &send, &agent).await;
+    let stopped = serde_json::to_vec(&json!({"method":"screencast_stop","params":{"handle":handle,"handoff_id":handoff_id}})).unwrap();
+    assert_eq!(control.request(&stopped).await.unwrap()["ok"], true);
+    let audit = fs::read_to_string(log).unwrap();
+    assert!(!audit.contains(secret));
+    assert!(audit.contains("secret_fill"));
+    assert!(audit.contains(&handoff_id));
+    extension.abort();
+    daemon.await.unwrap().unwrap();
+}
+
+async fn exercise_remote_stream(
+    path: &std::path::Path,
+    handle: &BrowserHandle,
+    handoff_id: &str,
+    events: &mpsc::Sender<FixtureEvent>,
+    agent: &BridgeClient,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    let mut socket = tokio::net::UnixStream::connect(path).await.unwrap();
+    let payload=serde_json::to_vec(&json!({
+        "type":"control","id":1,"request":{"method":"screencast_start","params":{
+            "handle":handle,"handoff_id":handoff_id,"config":{"format":{"format":"png"},"max_width":640,"max_height":480,"every_nth_frame":1}
+        }},
+    })).unwrap();
+    socket
+        .write_all(&u32::try_from(payload.len()).unwrap().to_le_bytes())
+        .await
+        .unwrap();
+    socket.write_all(&payload).await.unwrap();
+    assert_eq!(next_control_frame(&mut socket).await["ok"], true);
+    assert!(matches!(
+        agent.act(handle, BrowserAction::Back).await,
+        Err(BrowserError::HandoffPending)
+    ));
+    events.send(FixtureEvent::ScreenFrame).await.unwrap();
+    let image = timeout(Duration::from_secs(2), next_control_frame(&mut socket)).await.unwrap();
+    assert_eq!(image["event"], "screencast_frame");
+    assert_eq!(image["frame"]["width"], 1);
+}
+
+async fn next_control_frame(socket: &mut tokio::net::UnixStream) -> Value {
+    use tokio::io::AsyncReadExt as _;
+    let bytes = socket.read_u32_le().await.unwrap() as usize;
+    let mut body = vec![0; bytes];
+    socket.read_exact(&mut body).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn wait_ready(client: &BridgeClient) {
+    timeout(Duration::from_secs(2), async {
+        while client.ready().await.is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn bridge_quotas_isolate_owners_count_popups_and_recover_reclaimed_slots() {
     let root = tempfile::Builder::new().prefix("ob-").tempdir_in("/tmp").unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -471,6 +581,7 @@ async fn exercise_handoff(
 }
 
 enum FixtureEvent {
+    ScreenFrame,
     Lend,
     Diagnostics,
     Popup,
@@ -550,10 +661,21 @@ async fn fixture_request(tabs: &mut HashMap<i64, FixtureTab>, method: BridgeMeth
             assert!(CdpMethodPolicy::is_allowed_method(method), "{method}");
             cdp_reply(state, method, &params["params"])
         }
-        BridgeMethod::HandoffBegin => {
+        BridgeMethod::HandoffRemoteAttach => {
+            tabs.get_mut(&tab).unwrap().attached = true;
+            seen.send(tab).await.unwrap();
+            Value::Null
+        }
+        BridgeMethod::HandoffRemoteDetach | BridgeMethod::HandoffBegin => {
             tabs.get_mut(&tab).unwrap().attached = false;
             seen.send(-tab).await.unwrap();
             Value::Null
+        }
+        BridgeMethod::HandoffRemoteCall => {
+            let state = tabs.get_mut(&tab).unwrap();
+            assert!(state.attached);
+            let method = params["command"].as_str().unwrap();
+            cdp_reply(state, method, &params["params"])
         }
         BridgeMethod::Close => {
             tabs.remove(&tab);
@@ -575,6 +697,7 @@ fn fixture_event(tabs: &mut HashMap<i64, FixtureTab>, event: FixtureEvent) -> Ve
         params,
     };
     match event {
+        FixtureEvent::ScreenFrame => vec![diagnostics("Page.screencastFrame", json!({"data":PNG,"sessionId":4}))],
         FixtureEvent::Lend => {
             tabs.insert(9, FixtureTab::new(LENT));
             vec![BridgeEvent::TabLent {
@@ -650,6 +773,9 @@ fn cdp_reply(tab: &mut FixtureTab, method: &str, params: &Value) -> Value {
         }]}),
         "DOM.resolveNode" => json!({"object":{"objectId":"node"}}),
         "DOM.getNodeForLocation" => json!({"backendNodeId":7}),
+        "Runtime.callFunctionOn" if params["functionDeclaration"] == octoii_browser_cdp::CONFIRM_FOCUSED => {
+            json!({"result":{"value":true}})
+        }
         "Runtime.callFunctionOn" if params["executionContextId"].is_number() => {
             let values: Vec<_> = params["arguments"]
                 .as_array()

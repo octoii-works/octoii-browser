@@ -9,8 +9,8 @@ use std::{
 };
 
 use octoii_browser_core::{
-    ActionResult, BoxFuture, BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffRequest, HandoffState,
-    ObserveRequest, OpenRequest, OriginPolicy, PageView, ProfileMode, SessionId, Viewport,
+    ActionResult, BoxFuture, BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffRequest,
+    HandoffResolution, HandoffState, ObserveRequest, OpenRequest, OriginPolicy, PageView, ProfileMode, SessionId, Viewport,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -28,7 +28,10 @@ use crate::{
     string_field,
 };
 
+mod handoff;
 pub(crate) mod quota;
+mod screencast;
+use handoff::{Handoffs, Waiting, blank_view};
 use quota::{TabQuota, TabSlot};
 
 type Pool = AsyncMutex<Option<Arc<HostProcess>>>;
@@ -67,6 +70,7 @@ pub struct HostBackend {
     policy: Arc<OriginPolicy>,
     pool: Arc<Pool>,
     quota: Arc<TabQuota>,
+    handoffs: Arc<Handoffs>,
 }
 
 #[derive(Debug)]
@@ -76,6 +80,7 @@ struct HostProcess {
     options: HostOptions,
     tabs: Pages,
     quota: Arc<TabQuota>,
+    handoffs: Arc<Handoffs>,
     opens: AsyncMutex<HashMap<String, PendingOpen>>,
     children: Children,
     last_activity: Mutex<Instant>,
@@ -93,6 +98,8 @@ pub(crate) struct HostTab {
     published: AtomicBool,
     popup: Option<watch::Sender<PopupNavigation>>,
     slot: Mutex<Option<TabSlot>>,
+    handoffs: Arc<Handoffs>,
+    waiting: Mutex<Option<Waiting>>,
 }
 
 #[derive(Debug)]
@@ -169,6 +176,7 @@ impl HostBackend {
             policy: Arc::new(policy),
             pool: Arc::new(Pool::default()),
             quota,
+            handoffs: Arc::new(Handoffs::default()),
         })
     }
 
@@ -178,7 +186,14 @@ impl HostBackend {
             process.touch();
             return Ok(process.clone());
         }
-        let process = HostProcess::start(&self.binary, self.policy.clone(), self.options.clone(), self.quota.clone()).await?;
+        let process = HostProcess::start(
+            &self.binary,
+            self.policy.clone(),
+            self.options.clone(),
+            self.quota.clone(),
+            self.handoffs.clone(),
+        )
+        .await?;
         *pool = Some(process.clone());
         tokio::spawn(reap_idle(
             Arc::downgrade(&self.pool),
@@ -241,6 +256,7 @@ impl HostProcess {
         policy: Arc<OriginPolicy>,
         options: HostOptions,
         quota: Arc<TabQuota>,
+        handoffs: Arc<Handoffs>,
     ) -> Result<Arc<Self>, BrowserError> {
         let egress = EgressProxy::start(policy.clone()).await?;
         let credentials = egress.credentials();
@@ -255,6 +271,7 @@ impl HostProcess {
             options,
             tabs: Pages::default(),
             quota,
+            handoffs,
             opens: AsyncMutex::default(),
             children: Mutex::default(),
             last_activity: Mutex::new(Instant::now()),
@@ -284,6 +301,12 @@ impl HostProcess {
     async fn stop(&self) {
         let process = self.process.lock().expect("Chromium process").take();
         if let Some(process) = process {
+            let tabs: Vec<_> = self.tabs.lock().expect("Host tabs").values().cloned().collect();
+            for tab in tabs {
+                let _operation = tab.page.operation.lock().await;
+                let _ = tab.stop_cast().await;
+                tab.mark_closed();
+            }
             close_browser(&self.pipe).await;
             process.reap().await;
         }
@@ -408,6 +431,8 @@ impl HostProcess {
             published: AtomicBool::new(false),
             popup: target.opener.as_ref().map(|_| watch::channel(PopupNavigation::Waiting).0),
             slot: Mutex::new(slot),
+            handoffs: self.handoffs.clone(),
+            waiting: Mutex::default(),
             page: CdpPage::new(
                 BrowserHandle {
                     id: target.id.clone(),
@@ -458,9 +483,14 @@ impl HostProcess {
 
     async fn close_tab(&self, tab: &HostTab) -> Result<bool, BrowserError> {
         let _operation = tab.page.operation.lock().await;
+        self.close_tab_locked(tab).await
+    }
+
+    async fn close_tab_locked(&self, tab: &HostTab) -> Result<bool, BrowserError> {
         if tab.page.closed() {
             return Ok(false);
         }
+        let _ = tab.stop_cast().await;
         match self.close_target(&tab.page.handle().id).await {
             Ok(()) => Ok(true),
             Err(_) if tab.page.closed() => Ok(false),
@@ -471,12 +501,18 @@ impl HostProcess {
     fn remove(&self, id: &str) -> Option<String> {
         let context = {
             let mut tabs = self.tabs.lock().expect("Host tabs");
-            tabs.remove(id).and_then(|tab| {
-                tab.mark_closed();
-                let context = tab.context.clone()?;
-                (!tabs.values().any(|tab| tab.context.as_ref() == Some(&context))).then_some(context)
+            tabs.remove(id).map(|tab| {
+                let context = tab
+                    .context
+                    .clone()
+                    .filter(|context| !tabs.values().any(|tab| tab.context.as_ref() == Some(context)));
+                (tab, context)
             })
         };
+        let context = context.and_then(|(tab, context)| {
+            tab.mark_closed();
+            context
+        });
         self.children.lock().expect("Host popup handles").remove(id);
         self.touch();
         context
@@ -550,6 +586,7 @@ impl HostTab {
 
     fn mark_closed(&self) {
         self.page.mark_closed();
+        self.finish_handoff(HandoffResolution::Reclaim);
         self.slot.lock().expect("Host tab quota").take();
         if let Some(popup) = &self.popup {
             popup.send_replace(PopupNavigation::Rejected);
@@ -618,7 +655,12 @@ impl Drop for HostProcess {
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let pipe = self.pipe.clone();
+            let tabs = std::mem::take(self.tabs.get_mut().expect("Host tabs"));
             runtime.spawn(async move {
+                for tab in tabs.values() {
+                    let _ = tab.stop_cast().await;
+                    tab.mark_closed();
+                }
                 close_browser(&pipe).await;
                 process.reap().await;
             });
@@ -692,7 +734,15 @@ impl BrowserBackend for HostBackend {
         let handle = handle.clone();
         Box::pin(async move {
             let (_, tab) = self.tab(&handle).await?;
-            tab.page.observe(request).await
+            if let Some(state) = tab.pending() {
+                return Ok(blank_view(handle, state));
+            }
+            let _operation = tab.page.operation.lock().await;
+            if let Some(state) = tab.pending() {
+                return Ok(blank_view(handle, state));
+            }
+            tab.check_agent()?;
+            tab.page.observe_locked(request).await
         })
     }
 
@@ -700,6 +750,9 @@ impl BrowserBackend for HostBackend {
         let handle = handle.clone();
         Box::pin(async move {
             let (process, tab) = self.tab(&handle).await?;
+            tab.check_agent()?;
+            let _operation = tab.page.operation.lock().await;
+            tab.check_agent()?;
             if let BrowserAction::Eval { approval_digest, .. } = &action {
                 action.validate()?;
                 if !self.options.approved_eval_digests.contains(approval_digest) {
@@ -709,26 +762,30 @@ impl BrowserBackend for HostBackend {
                 }
             }
             let last = tab.page.latest_download();
-            let mut result = tab.page.act(action).await?;
+            let mut result = tab.page.act_locked(action).await?;
             result.spawned_handle = process.next_child(&handle.id).await;
             result.download = tab.page.latest_download().filter(|download| Some(download) != last.as_ref());
             Ok(result)
         })
     }
 
-    fn request_handoff(&self, handle: &BrowserHandle, _: HandoffRequest) -> BoxFuture<'_, Result<HandoffState, BrowserError>> {
-        self.no_handoff(handle)
+    fn request_handoff(&self, handle: &BrowserHandle, request: HandoffRequest) -> BoxFuture<'_, Result<HandoffState, BrowserError>> {
+        let handle = handle.clone();
+        Box::pin(async move { self.begin(&handle, request).await })
     }
 
-    fn wait_handoff(&self, handle: &BrowserHandle, _: &str) -> BoxFuture<'_, Result<HandoffState, BrowserError>> {
-        self.no_handoff(handle)
+    fn wait_handoff(&self, handle: &BrowserHandle, id: &str) -> BoxFuture<'_, Result<HandoffState, BrowserError>> {
+        let (handle, id) = (handle.clone(), id.to_owned());
+        Box::pin(async move { self.wait(&handle, &id).await })
     }
 
     fn close(&self, handle: &BrowserHandle) -> BoxFuture<'_, Result<(), BrowserError>> {
         let handle = handle.clone();
         Box::pin(async move {
             let (process, tab) = self.tab(&handle).await?;
-            process.close_tab(&tab).await?;
+            let _operation = tab.page.operation.lock().await;
+            tab.check_agent()?;
+            process.close_tab_locked(&tab).await?;
             Ok(())
         })
     }
@@ -751,16 +808,6 @@ impl BrowserBackend for HostBackend {
                 .collect();
             handles.sort_unstable_by(|left, right| left.id.cmp(&right.id));
             Ok(handles)
-        })
-    }
-}
-
-impl HostBackend {
-    fn no_handoff(&self, handle: &BrowserHandle) -> BoxFuture<'_, Result<HandoffState, BrowserError>> {
-        let handle = handle.clone();
-        Box::pin(async move {
-            self.tab(&handle).await?;
-            Err(BrowserError::BackendUnavailable("human handoff requires a UserBrowser tab".into()))
         })
     }
 }
@@ -790,6 +837,10 @@ async fn dispatch_events(mut events: mpsc::Receiver<Value>, pipe: Arc<Pipe>, hos
                         if method=="Page.frameNavigated" && let Some(frame)=params["frame"]["id"].as_str() {
                             host.downloads.note_frame(frame,&tab.page.handle().id);
                         }
+                        tab.cast_event(method, params);
+                        if method == "Page.screencastFrame" {
+                            continue;
+                        }
                         tab.page.event(method,params);
                         if tab.page.closed() {
                             tab.mark_closed();
@@ -805,7 +856,8 @@ async fn dispatch_events(mut events: mpsc::Receiver<Value>, pipe: Arc<Pipe>, hos
         }
     }
     if let Some(host) = host.upgrade() {
-        for tab in host.tabs.lock().expect("Host tabs").values() {
+        let tabs: Vec<_> = host.tabs.lock().expect("Host tabs").values().cloned().collect();
+        for tab in tabs {
             tab.mark_closed();
         }
     }

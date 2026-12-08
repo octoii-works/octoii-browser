@@ -1,17 +1,17 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use octoii_browser_core::{
-    BoxFuture, BrowserError, BrowserHandle, ConsoleEntry, DiagnosticsBatch, DownloadArtifact, NetworkEntry, ObserveRequest, ObserveView,
-    OriginPolicy, PageError, PageView, Sanitizer, ScreenshotArtifact, ScreenshotFormat, ScreenshotRequest, Viewport, ViewportMetrics,
-    WaitCondition,
+    AuditOrigin, BoxFuture, BrowserError, BrowserHandle, ConsoleEntry, DiagnosticsBatch, DownloadArtifact, NetworkEntry, ObserveRequest,
+    ObserveView, OriginPolicy, PageError, PageView, Sanitizer, ScreenshotArtifact, ScreenshotFormat, ScreenshotRequest, Viewport,
+    ViewportMetrics, WaitCondition,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -19,7 +19,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-use crate::{UploadPolicy, process::now_ms, string_field};
+use crate::{UploadPolicy, process::now_ms, redactions::Redactions, string_field};
 use url::{Origin, Url};
 
 pub trait CdpTransport: Send + Sync {
@@ -56,6 +56,7 @@ pub struct CdpPage<T> {
     pub(crate) operation: AsyncMutex<()>,
     transport: T,
     pub(crate) uploads: UploadPolicy,
+    pub(crate) human_mouse_buttons: AtomicU8,
     closed: AtomicBool,
     loaded: watch::Sender<String>,
     data: Mutex<PageData>,
@@ -65,6 +66,9 @@ pub struct CdpPage<T> {
 struct PageData {
     epoch: u64,
     refs: HashMap<String, ElementRef>,
+    refs_loader: Option<String>,
+    redactions: Option<Redactions>,
+    private_loaders: HashSet<String>,
     network: VecDeque<NetworkEntry>,
     console: VecDeque<ConsoleEntry>,
     errors: VecDeque<PageError>,
@@ -85,7 +89,7 @@ pub(crate) struct ElementRef {
 pub(crate) struct Document {
     pub(crate) url: String,
     pub(crate) context: u64,
-    loader: String,
+    pub(crate) loader: String,
     pub(crate) frame_id: String,
     pub(crate) epoch: u64,
 }
@@ -98,6 +102,7 @@ impl<T: CdpTransport> CdpPage<T> {
             scope,
             transport,
             uploads,
+            human_mouse_buttons: AtomicU8::new(0),
             operation: AsyncMutex::new(()),
             closed: AtomicBool::new(false),
             loaded: watch::channel(String::new()).0,
@@ -122,7 +127,16 @@ impl<T: CdpTransport> CdpPage<T> {
         if self.closed() {
             return Err(BrowserError::HandleNotFound);
         }
-        self.transport.call(method, params).await
+        self.transport.call(method, params).await.map_err(|mut error| {
+            if let BrowserError::PolicyDenied(detail)
+            | BrowserError::BackendUnavailable(detail)
+            | BrowserError::Protocol(detail)
+            | BrowserError::Io(detail) = &mut error
+            {
+                *detail = self.redact_text(detail);
+            }
+            error
+        })
     }
 
     /// # Errors
@@ -192,9 +206,22 @@ impl<T: CdpTransport> CdpPage<T> {
     }
 
     pub(crate) async fn document(&self) -> Result<Document, BrowserError> {
+        let (frame, epoch) = self.main_frame().await?;
+        self.frame_document(&frame, epoch).await
+    }
+
+    pub(crate) async fn trusted_document(&self, origin: &str) -> Result<Document, BrowserError> {
+        let (frame, epoch) = self.main_frame().await?;
+        if AuditOrigin::from_url(string_field(&frame, "url")?).is_none_or(|actual| actual.as_str() != origin) {
+            return Err(BrowserError::OriginOrRpMismatch);
+        }
+        self.frame_document(&frame, epoch).await
+    }
+
+    async fn main_frame(&self) -> Result<(Value, u64), BrowserError> {
         let epoch = self.data.lock().expect("host page data").epoch;
-        let tree = self.call("Page.getFrameTree", json!({})).await?;
-        self.frame_document(&tree["frameTree"]["frame"], epoch).await
+        let mut tree = self.call("Page.getFrameTree", json!({})).await?;
+        Ok((tree["frameTree"]["frame"].take(), epoch))
     }
 
     pub(crate) async fn frame_document(&self, frame: &Value, epoch: u64) -> Result<Document, BrowserError> {
@@ -269,12 +296,13 @@ impl<T: CdpTransport> CdpPage<T> {
     pub fn cite(&self, text: &str) {
         let mut data = self.data.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let seq = data.next_seq();
+        let text = data.clean_text(text, 2_048);
         push(
             &mut data.console,
             ConsoleEntry {
                 seq,
                 level: "cite".into(),
-                text: Sanitizer::sanitize_text(text, 2_048).0,
+                text,
                 timestamp_ms: now_ms(),
             },
             500,
@@ -285,11 +313,12 @@ impl<T: CdpTransport> CdpPage<T> {
         let mut data = self.data.lock().expect("host page data");
         data.epoch += 1;
         data.refs.clear();
+        data.refs_loader = None;
     }
 
     pub(crate) fn node(&self, document: &Document, reference: &str) -> Result<ElementRef, BrowserError> {
         let data = self.data.lock().expect("host page data");
-        if data.epoch != document.epoch {
+        if data.epoch != document.epoch || data.refs_loader.as_ref() != Some(&document.loader) {
             return Err(BrowserError::StaleElementRef);
         }
         data.refs.get(reference).cloned().ok_or(BrowserError::StaleElementRef)
@@ -310,17 +339,26 @@ impl<T: CdpTransport> CdpPage<T> {
     /// Panics if the internal page state lock has been poisoned.
     pub async fn observe(&self, request: ObserveRequest) -> Result<PageView, BrowserError> {
         let _operation = self.operation.lock().await;
+        self.observe_locked(request).await
+    }
+
+    pub(crate) async fn observe_locked(&self, request: ObserveRequest) -> Result<PageView, BrowserError> {
         request.validate()?;
         let request = request.bounded();
         if request.view.has_tree() {
             self.invalidate_refs();
         }
         let document = self.document().await?;
+        if request.screenshot.is_some() && self.private_document(&document.loader) {
+            return Err(BrowserError::PolicyDenied(
+                "screenshots are disabled for a document containing trusted input".into(),
+            ));
+        }
         let expression = format!("({})({})", crate::snapshot::OBSERVE_PAGE, json!(request.root_selector));
         let page = self.evaluate(document.context, &expression).await?;
         if page["missing"] == true {
             let selector = request.root_selector.as_deref().unwrap_or_default();
-            return Err(BrowserError::SelectorNotFound(Sanitizer::sanitize_text(selector, 512).0));
+            return Err(BrowserError::SelectorNotFound(self.clean_text(selector, 512)));
         }
         let (content, content_truncated, refs, marks) = match request.view {
             ObserveView::Viewport | ObserveView::FullPage => {
@@ -344,12 +382,13 @@ impl<T: CdpTransport> CdpPage<T> {
         }
         if let Some(refs) = refs {
             data.refs = refs;
+            data.refs_loader = Some(document.loader.clone());
         }
         let cursor = request.diag_cursor.unwrap_or_default();
         Ok(PageView {
             handle: self.handle.clone(),
-            url: Sanitizer::sanitize_url(&document.url),
-            title: short(&page["title"]),
+            url: data.clean_url(&document.url),
+            title: data.short(&page["title"]),
             epoch: data.epoch,
             viewport: serde_json::from_value::<ViewportMetrics>(page["viewport"].clone()).map_err(|_| bad_response())?,
             view: request.view,
@@ -374,7 +413,8 @@ impl<T: CdpTransport> CdpPage<T> {
         );
         let data = self.evaluate(document.context, &expression).await?;
         let source = string_field(&data, "content")?;
-        let (source, source_truncated) = Sanitizer::sanitize_text(source, request.max_content_bytes);
+        let source = self.redact_text(source);
+        let (source, source_truncated) = Sanitizer::sanitize_text(&source, request.max_content_bytes);
         let mut parts = source.split("@@OCTOII_URL_");
         let mut body = parts.next().unwrap_or_default().to_owned();
         for part in parts {
@@ -382,7 +422,7 @@ impl<T: CdpTransport> CdpPage<T> {
                 && let Ok(index) = index.parse::<usize>()
             {
                 if let Some(link) = data["links"][index].as_str() {
-                    let url = Sanitizer::sanitize_url(link);
+                    let url = self.data.lock().expect("page data").clean_url(link);
                     if request.view == ObserveView::Html {
                         body.push_str(
                             &url.replace('&', "&amp;")
@@ -399,6 +439,7 @@ impl<T: CdpTransport> CdpPage<T> {
                 body.push_str(part);
             }
         }
+        let mut body = self.redact_text(&body);
         let truncated = body.len() > request.max_content_bytes;
         body.truncate(body.floor_char_boundary(request.max_content_bytes.min(body.len())));
         Ok((body, source_truncated || truncated || data["truncated"] == true))
@@ -423,6 +464,38 @@ impl<T: CdpTransport> CdpPage<T> {
         }
         let bytes = STANDARD.decode(encoded).map_err(|_| bad_response())?;
         ScreenshotArtifact::decode(request.format, bytes, request.max_bytes)
+    }
+
+    pub(crate) fn remember_secret(&self, secret: &str, loader: &str) -> Result<(), BrowserError> {
+        let mut data = self.data.lock().expect("page data");
+        data.mark_private(loader)?;
+        if data.redactions.is_none() {
+            data.redactions = Some(Redactions::new()?);
+        }
+        let redactions = data.redactions.as_mut().expect("initialized redactions");
+        redactions.remember(secret)
+    }
+
+    pub(crate) fn mark_private(&self, loader: &str) -> Result<(), BrowserError> {
+        self.data.lock().expect("page data").mark_private(loader)
+    }
+
+    pub(crate) fn private_document(&self, loader: &str) -> bool {
+        self.data.lock().expect("page data").private_loaders.contains(loader)
+    }
+
+    pub(crate) fn redact_text(&self, text: &str) -> String {
+        self.data.lock().expect("page data").redact(text)
+    }
+
+    pub(crate) fn clean_text(&self, text: &str, max_bytes: usize) -> String {
+        self.data.lock().expect("page data").clean_text(text, max_bytes)
+    }
+
+    pub(crate) fn redact_value(&self, value: &mut Value) {
+        if let Some(redactions) = &self.data.lock().expect("page data").redactions {
+            redactions.redact_value(value);
+        }
     }
 
     pub(crate) async fn wait(&self, condition: WaitCondition, timeout_ms: Option<u64>) -> Result<(), BrowserError> {
@@ -452,8 +525,14 @@ impl<T: CdpTransport> CdpPage<T> {
         };
         match condition {
             WaitCondition::Load => Ok(self.evaluate(document.context, "document.readyState").await? == "complete"),
-            WaitCondition::UrlContains { substring } => Ok(Sanitizer::sanitize_url(&document.url).contains(substring)),
+            WaitCondition::UrlContains { substring } => Ok(self.redact_text(&Sanitizer::sanitize_url(&document.url)).contains(substring)),
             WaitCondition::Text { text } => {
+                if self.private_document(&document.loader) {
+                    let body = self
+                        .evaluate(document.context, "(document.body?.innerText ?? '').slice(0, 1048576)")
+                        .await?;
+                    return Ok(self.redact_text(body.as_str().ok_or_else(bad_response)?).contains(text));
+                }
                 let expression = format!("(document.body?.innerText ?? '').includes({})", json!(text));
                 Ok(self.evaluate(document.context, &expression).await? == true)
             }
@@ -508,17 +587,40 @@ fn bad_response() -> BrowserError {
     BrowserError::Protocol("invalid Chromium page response".into())
 }
 
-fn short(value: &Value) -> String {
-    Sanitizer::sanitize_text(value.as_str().unwrap_or_default(), 2_048).0
-}
-
-fn diagnostic_url(value: &Value) -> String {
-    let mut url = Sanitizer::sanitize_url(value.as_str().unwrap_or_default());
-    url.truncate(url.floor_char_boundary(2_048));
-    url
-}
-
 impl PageData {
+    fn mark_private(&mut self, loader: &str) -> Result<(), BrowserError> {
+        if self.private_loaders.len() >= 128 && !self.private_loaders.contains(loader) {
+            return Err(BrowserError::PolicyDenied("trusted input document capacity reached".into()));
+        }
+        self.private_loaders.insert(loader.to_owned());
+        Ok(())
+    }
+
+    fn redact(&self, text: &str) -> String {
+        self.redactions
+            .as_ref()
+            .map_or_else(|| text.to_owned(), |redactions| redactions.redact(text))
+    }
+
+    fn clean_text(&self, text: &str, max_bytes: usize) -> String {
+        let text = self.redact(text);
+        Sanitizer::sanitize_text(&text, max_bytes).0
+    }
+
+    fn short(&self, value: &Value) -> String {
+        self.clean_text(value.as_str().unwrap_or_default(), 2_048)
+    }
+
+    fn clean_url(&self, raw: &str) -> String {
+        self.redact(&Sanitizer::sanitize_url(raw))
+    }
+
+    fn diagnostic_url(&self, value: &Value) -> String {
+        let mut url = self.clean_url(value.as_str().unwrap_or_default());
+        url.truncate(url.floor_char_boundary(2_048));
+        url
+    }
+
     fn diagnostics(&self, cursor: u64) -> DiagnosticsBatch {
         DiagnosticsBatch {
             console: self.console.iter().filter(|entry| entry.seq > cursor).cloned().collect(),
@@ -554,10 +656,10 @@ impl PageData {
             id.into(),
             NetworkEntry {
                 seq: 0,
-                method: short(&params["request"]["method"]),
-                url: diagnostic_url(&params["request"]["url"]),
+                method: self.short(&params["request"]["method"]),
+                url: self.diagnostic_url(&params["request"]["url"]),
                 status: None,
-                resource_type: short(&params["type"]),
+                resource_type: self.short(&params["type"]),
                 failed_reason: None,
                 timestamp_ms: now_ms(),
             },
@@ -569,7 +671,7 @@ impl PageData {
             entry.seq = self.next_seq();
             entry.status = params["response"]["status"].as_u64().and_then(|status| u16::try_from(status).ok());
             if method == "Network.loadingFailed" {
-                entry.failed_reason = Some(short(&params["errorText"]));
+                entry.failed_reason = Some(self.short(&params["errorText"]));
             }
             push(&mut self.network, entry, 500);
         }
@@ -583,17 +685,17 @@ impl PageData {
             .take(16)
             .map(|arg| {
                 if arg["value"].is_string() {
-                    short(&arg["value"])
+                    arg["value"].as_str().unwrap_or_default()
                 } else {
-                    short(&arg["description"])
+                    arg["description"].as_str().unwrap_or_default()
                 }
             })
             .collect::<Vec<_>>()
             .join(" ");
         let entry = ConsoleEntry {
             seq: self.next_seq(),
-            level: short(&params["type"]),
-            text: Sanitizer::sanitize_text(&text, 2_048).0,
+            level: self.short(&params["type"]),
+            text: self.clean_text(&text, 2_048),
             timestamp_ms: now_ms(),
         };
         push(&mut self.console, entry, 500);
@@ -605,8 +707,8 @@ impl PageData {
             seq: self.next_seq(),
             message: details["exception"]["description"]
                 .as_str()
-                .map_or_else(|| short(&details["text"]), |text| Sanitizer::sanitize_text(text, 2_048).0),
-            source: diagnostic_url(&details["url"]),
+                .map_or_else(|| self.short(&details["text"]), |text| self.clean_text(text, 2_048)),
+            source: self.diagnostic_url(&details["url"]),
             timestamp_ms: now_ms(),
         };
         push(&mut self.errors, entry, 200);

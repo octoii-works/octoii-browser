@@ -1,9 +1,9 @@
 export const WIRE = {
-  "version": 2,
+  "version": 3,
   "host": "dev.octoii.browser",
   "extension_max_frame": 1048576,
   "bridge_max_frame": 8388608,
-  "methods": ["open", "observe", "act", "handoff.begin", "handoff.wait", "close", "release", "list", "validate.url", "cdp.call"],
+  "methods": ["open", "observe", "act", "handoff.begin", "handoff.wait", "close", "release", "list", "validate.url", "cdp.call", "handoff.remote_attach", "handoff.remote_detach", "handoff.remote_call", "handoff.resolve"],
   "events": ["extension_hello", "policy_changed", "tab_lent", "tab_reclaimed", "tab_closed", "tab_navigated", "handoff_resolved", "cite_selected", "cdp_event", "tab_adopted"]
 } as const;
 
@@ -37,6 +37,9 @@ export type HandoffReason =
 export interface Handoff {
   state: "waiting_for_human";
   handoff_id: string;
+  handle_id: string;
+  origin: string;
+  expires_at_ms: number | null;
   reason: HandoffReason;
   instructions: string;
   started_at_ms: number;
@@ -55,6 +58,17 @@ export interface CdpCall {
   params: Record<string, unknown>;
 }
 
+export interface RemoteHandoffParams {
+  tab_id: number;
+  handoff_id: string;
+}
+
+export type RemoteHandoffCall = RemoteHandoffParams & CdpCall;
+
+export interface ResolveHandoffParams extends RemoteHandoffParams {
+  resolution: Resolution;
+}
+
 export type BridgeEvent =
   | { kind: "extension_hello"; version: number; allowed_origins: string[] }
   | { kind: "policy_changed"; allowed_origins: string[] }
@@ -67,7 +81,8 @@ export type BridgeEvent =
 
 export interface BridgeError {
   code: "policy_denied" | "invalid_url" | "tab_not_leased" | "handle_not_found" |
-    "stale_element_ref" | "handoff_pending" | "handoff_reclaimed" | "eval_approval_mismatch" |
+    "stale_element_ref" | "handoff_pending" | "handoff_reclaimed" | "handoff_not_active" |
+    "origin_or_rp_mismatch" | "eval_approval_mismatch" |
     "payload_too_large" | "timeout" | "backend_unavailable" | "protocol" | "io";
   detail?: string;
 }

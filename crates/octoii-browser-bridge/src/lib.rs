@@ -2,6 +2,8 @@
 
 mod audit_log;
 mod client;
+mod control;
+mod control_contract;
 mod daemon;
 mod grants;
 mod lease;
@@ -10,6 +12,8 @@ mod socket;
 
 pub use audit_log::JsonlAuditSink;
 pub use client::BridgeClient;
+pub use control::{CONTROL_MAX_FRAME, ControlClient, ControlServer};
+pub use control_contract::*;
 pub use daemon::BridgeDaemon;
 pub use grants::OriginGrants;
 pub use protocol::{

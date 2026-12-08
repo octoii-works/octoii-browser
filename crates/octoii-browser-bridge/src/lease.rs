@@ -28,6 +28,7 @@ pub(crate) enum TabLeaseKind {
 #[derive(Debug)]
 pub(crate) struct TabLease {
     pub(crate) page: Arc<CdpPage<NativeTabTransport>>,
+    pub(crate) remote_id: Option<String>,
     pub(crate) ready: bool,
     pub(crate) children: VecDeque<BrowserHandle>,
     pub(crate) kind: TabLeaseKind,
@@ -141,6 +142,7 @@ impl TabLeaseTable {
             tab_id,
             TabLease {
                 page: page.clone(),
+                remote_id: None,
                 ready: false,
                 children: VecDeque::new(),
                 kind,
@@ -169,6 +171,17 @@ impl TabLeaseTable {
 
     pub(crate) fn tab(&self, tab_id: i64) -> Result<&TabLease, BrowserError> {
         self.by_tab.get(&tab_id).ok_or(BrowserError::TabNotLeased)
+    }
+
+    pub(crate) fn tab_mut(&mut self, id: i64) -> Result<&mut TabLease, BrowserError> {
+        self.by_tab.get_mut(&id).ok_or(BrowserError::TabNotLeased)
+    }
+
+    pub(crate) fn remote_tabs(&self) -> Vec<(i64, String)> {
+        self.by_tab
+            .iter()
+            .filter_map(|(id, lease)| lease.remote_id.as_ref().map(|remote| (*id, remote.clone())))
+            .collect()
     }
 
     pub(crate) fn touch(&mut self, tab_id: i64) {
@@ -221,7 +234,6 @@ impl TabLeaseTable {
             instructions: Sanitizer::sanitize_text(&request.instructions, 2_048).0,
             started_at_ms: now_ms(),
         };
-        lease.page.invalidate_references();
         lease.deadline = Some(Instant::now() + timeout);
         lease.state.send_replace(state.clone());
         Ok(state)
