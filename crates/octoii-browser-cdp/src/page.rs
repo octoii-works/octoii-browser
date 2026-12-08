@@ -46,6 +46,7 @@ struct PageData {
 pub(crate) struct Document {
     pub(crate) url: String,
     pub(crate) context: u64,
+    loader: String,
     epoch: u64,
 }
 
@@ -142,6 +143,7 @@ impl Tab {
         let tree = self.call("Page.getFrameTree", json!({})).await?;
         let frame = &tree["frameTree"]["frame"];
         let frame_id = string_field(frame, "id")?;
+        let loader = string_field(frame, "loaderId")?.to_owned();
         let mut raw = string_field(frame, "url")?.to_owned();
         if let Some(fragment) = frame["urlFragment"].as_str() {
             raw.push_str(fragment);
@@ -165,8 +167,27 @@ impl Tab {
         Ok(Document {
             url: url.into(),
             context,
+            loader,
             epoch,
         })
+    }
+
+    pub(crate) async fn wait_after_navigation(&self, before: &Document, policy: &OriginPolicy) -> Result<(), BrowserError> {
+        timeout(Duration::from_secs(12), async {
+            loop {
+                if self.closed() {
+                    return Err(BrowserError::HandleNotFound);
+                }
+                if let Ok(next) = self.document(policy).await
+                    && (next.loader != before.loader || next.url != before.url)
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| BrowserError::Timeout)?
     }
 
     pub(crate) async fn evaluate(&self, context: u64, expression: &str) -> Result<Value, BrowserError> {

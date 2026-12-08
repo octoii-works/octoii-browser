@@ -26,7 +26,7 @@ fn dry_run_then_register_native_messaging_manifest() {
     let path = std::path::Path::new(preview[0]["path"].as_str().unwrap());
     assert!(path.starts_with(home.path()));
     assert!(!path.exists());
-    assert!(command().status().unwrap().success());
+    assert!(command().output().unwrap().status.success());
     let manifest: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(manifest["name"], "dev.octoii.browser");
     assert_eq!(manifest["type"], "stdio");

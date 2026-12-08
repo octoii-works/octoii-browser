@@ -6,6 +6,14 @@ use crate::{
     page::{Document, Tab, runtime_result},
 };
 
+const REQUIRES_HUMAN: &str = r#"
+    function(element) {
+        const inputs = 'input[type="password"],[autocomplete~="one-time-code"],[autocomplete~="current-password"],[autocomplete~="new-password"],[autocomplete~="cc-number"],[autocomplete~="cc-csc"],[autocomplete~="cc-exp"]';
+        return !!element && (element.matches(inputs) || !!element.closest('form')?.querySelector(inputs) ||
+            !!element.closest('[data-sitekey]'));
+    }
+"#;
+
 impl Tab {
     pub(crate) async fn act(&self, action: BrowserAction, policy: &OriginPolicy) -> Result<ActionResult, BrowserError> {
         match action {
@@ -13,9 +21,10 @@ impl Tab {
             BrowserAction::Back => self.history(-1, policy).await?,
             BrowserAction::Forward => self.history(1, policy).await?,
             BrowserAction::Reload { ignore_cache } => {
-                self.document(policy).await?;
+                let before = self.document(policy).await?;
                 self.invalidate_refs();
                 self.call("Page.reload", json!({"ignoreCache":ignore_cache})).await?;
+                self.wait_after_navigation(&before, policy).await?;
             }
             BrowserAction::Resize { viewport } => self.resize(viewport).await?,
             BrowserAction::Dialog { accept, prompt_text } => {
@@ -46,6 +55,7 @@ impl Tab {
                 submit,
             } => {
                 let node = self.node(document, &ref_id)?;
+                self.guard_input(document, node).await?;
                 self.call("DOM.focus", json!({"backendNodeId":node})).await?;
                 if clear_first {
                     self.element_function(document, node,
@@ -62,6 +72,8 @@ impl Tab {
                 }
             }
             BrowserAction::Press { key, modifiers } => {
+                let focused = format!("({REQUIRES_HUMAN})(document.activeElement)");
+                require_human(self.evaluate(document.context, &focused).await?.as_bool())?;
                 let modifiers = modifiers
                     .iter()
                     .map(|key| match key {
@@ -115,6 +127,7 @@ impl Tab {
     }
 
     async fn history(&self, offset: i64, policy: &OriginPolicy) -> Result<(), BrowserError> {
+        let before = self.document(policy).await?;
         let history = self.call("Page.getNavigationHistory", json!({})).await?;
         let index = history["currentIndex"].as_i64().ok_or_else(bad_history)?;
         let index = usize::try_from(index + offset).map_err(|_| bad_history())?;
@@ -124,10 +137,12 @@ impl Tab {
         network::resolve(policy, &url).await?;
         self.invalidate_refs();
         self.call("Page.navigateToHistoryEntry", json!({"entryId":entry["id"]})).await?;
-        Ok(())
+        self.wait_after_navigation(&before, policy).await
     }
 
     async fn click(&self, document: &Document, reference: &str, button: MouseButton, count: u8) -> Result<(), BrowserError> {
+        let node = self.node(document, reference)?;
+        self.guard_input(document, node).await?;
         let (x, y) = self.point(document, reference).await?;
         let button = match button {
             MouseButton::Left => "left",
@@ -155,6 +170,11 @@ impl Tab {
             vec![],
         ).await?;
         value[0].as_f64().zip(value[1].as_f64()).ok_or(BrowserError::StaleElementRef)
+    }
+
+    async fn guard_input(&self, document: &Document, node: u64) -> Result<(), BrowserError> {
+        let function = format!("function(){{return ({REQUIRES_HUMAN})(this);}}");
+        require_human(self.element_function(document, node, &function, vec![]).await?.as_bool())
     }
 
     async fn element_function(&self, document: &Document, node: u64, function: &str, params: Vec<Value>) -> Result<Value, BrowserError> {
@@ -223,6 +243,16 @@ impl Tab {
         )
         .await?;
         Ok(())
+    }
+}
+
+fn require_human(value: Option<bool>) -> Result<(), BrowserError> {
+    if value == Some(false) {
+        Ok(())
+    } else {
+        Err(BrowserError::PolicyDenied(
+            "credentials, verification and payment require human input".into(),
+        ))
     }
 }
 

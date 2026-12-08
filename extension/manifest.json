@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Octoii Browser Bridge",
+  "description": "Lend a tab and take over browser tasks from Octoii agents.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "106",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "tabGroups",
+    "scripting",
+    "activeTab",
+    "storage"
+  ],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "background": {
+    "service_worker": "dist/background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  }
+}

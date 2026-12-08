@@ -20,13 +20,14 @@ pub(crate) const MAX_HANDOFF_SECS: u64 = 3_600;
 #[derive(Debug)]
 pub(crate) enum TabLeaseKind {
     AgentOwned { idle_ttl: Duration },
-    UserLent { origin: Origin },
+    UserLent,
 }
 
 #[derive(Debug)]
 pub(crate) struct TabLease {
     pub(crate) handle: BrowserHandle,
     pub(crate) kind: TabLeaseKind,
+    pub(crate) origin: Origin,
     pub(crate) operations: Arc<Mutex<()>>,
     state: watch::Sender<HandoffState>,
     deadline: Option<Instant>,
@@ -59,10 +60,8 @@ impl TabLease {
     }
 
     pub(crate) fn check_origin(&self, origin: &Origin) -> Result<(), BrowserError> {
-        if let TabLeaseKind::UserLent { origin: lent } = &self.kind
-            && origin != lent
-        {
-            return Err(BrowserError::PolicyDenied("lent tab left its granted origin".into()));
+        if origin != &self.origin {
+            return Err(BrowserError::PolicyDenied("leased tab left its granted origin".into()));
         }
         Ok(())
     }
@@ -85,16 +84,16 @@ pub(crate) struct TabLeaseTable {
 }
 
 impl TabLeaseTable {
-    pub(crate) fn insert_agent(&mut self, tab_id: i64, ttl: Option<u64>) -> Result<BrowserHandle, BrowserError> {
+    pub(crate) fn insert_agent(&mut self, tab_id: i64, ttl: Option<u64>, origin: Origin) -> Result<BrowserHandle, BrowserError> {
         let idle_ttl = ttl.map_or(DEFAULT_IDLE, |ttl| Duration::from_secs(ttl.clamp(1, 86_400)));
-        self.insert(tab_id, TabLeaseKind::AgentOwned { idle_ttl })
+        self.insert(tab_id, TabLeaseKind::AgentOwned { idle_ttl }, origin)
     }
 
     pub(crate) fn insert_lent(&mut self, tab_id: i64, origin: Origin) -> Result<BrowserHandle, BrowserError> {
-        self.insert(tab_id, TabLeaseKind::UserLent { origin })
+        self.insert(tab_id, TabLeaseKind::UserLent, origin)
     }
 
-    fn insert(&mut self, tab_id: i64, kind: TabLeaseKind) -> Result<BrowserHandle, BrowserError> {
+    fn insert(&mut self, tab_id: i64, kind: TabLeaseKind, origin: Origin) -> Result<BrowserHandle, BrowserError> {
         if tab_id < 0 || self.by_tab.contains_key(&tab_id) {
             return Err(BrowserError::Protocol("invalid or already leased browser tab".into()));
         }
@@ -109,6 +108,7 @@ impl TabLeaseTable {
             TabLease {
                 handle: handle.clone(),
                 kind,
+                origin,
                 operations: Arc::new(Mutex::new(())),
                 state: watch::channel(HandoffState::Active).0,
                 deadline: None,

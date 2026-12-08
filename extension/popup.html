@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Octoii Browser</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="dist/popup.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Octoii Browser</h1>
+    <p id="status" role="status">Connecting to the native host…</p>
+  </header>
+  <main>
+    <div class="actions" aria-label="Current tab">
+      <button type="button" id="lend">Lend this tab</button>
+      <button type="button" id="continue" hidden>Continue</button>
+      <button type="button" id="reclaim" hidden>Reclaim this tab</button>
+      <button type="button" id="cite" hidden>Cite an element</button>
+    </div>
+    <p id="error" role="alert" hidden></p>
+    <section aria-labelledby="sites-title">
+      <h2 id="sites-title">Allowed sites</h2>
+      <ul id="origins"></ul>
+      <form id="add">
+        <label for="origin">Site origin</label>
+        <div class="add-row">
+          <input id="origin" type="url" autocomplete="off" required placeholder="https://example.com">
+          <button type="submit">Allow</button>
+        </div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

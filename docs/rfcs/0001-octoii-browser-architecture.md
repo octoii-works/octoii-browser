@@ -256,9 +256,10 @@ octoii-browser/
 
 `TabLeaseTable` 是桥接层的唯一访问控制真相源：
 
+- 每个租约绑定一个精确 Origin。
 - `TabLeaseKind`:
-  - `AgentOwned { group_id: Option<i64>, label: Option<String>, idle_ttl: Duration }`：由 `open` 创建，放入折叠的 `"Octoii Agents"` Tab Group，受 `OriginPolicy` 持续约束，超时空闲自动关闭。
-  - `UserLent { lent_origin: String }`：由用户在扩展 popup 点击 `Lend this tab` 显式授予，**单标签页 + 单 Origin 锁定**（若页面跨出该 origin，则自动撤销租约，由用户按需重新借出）。
+  - `AgentOwned { idle_ttl: Duration }`：由 `open` 创建，放入折叠的 `"Octoii Agents"` Tab Group，受 `OriginPolicy` 持续约束，超时空闲自动关闭。
+  - `UserLent`：由用户在扩展 popup 点击 `Lend this tab` 显式授予，**单标签页 + 单 Origin 锁定**（若页面跨出该 origin，则自动撤销租约，由用户按需重新借出）。
 - **核心不变量**：
   - 扩展严禁上报未授权标签页列表；
   - `BridgeDaemon` 在转发任何 `observe` / `act` / `handoff` / `close` 前先查 `TabLeaseTable`，未命中一律返回 `BrowserError::TabNotLeased`；
@@ -275,6 +276,7 @@ Active ──request_handoff──▶ WaitingForHuman ──Continue──▶ Ac
 - 进入 `WaitingForHuman` 后：
   - 守护进程向扩展发送 `handoff.begin`，扩展置顶对应窗口并激活该标签页，在页面顶部挂载状态条（展示原因、简短说明以及 `Continue` / `Reclaim` 按钮）。
   - 在 `WaitingForHuman` 期间，任何 Agent 发起的 `act` 请求均被 `BridgeDaemon` 立即拒绝（`BrowserError::HandoffPending`），`observe` 可返回当前 `HandoffState`。
+  - 人工可以在接管期间跳转到登录提供方，只有回到租约的 Origin 后才能 Continue。
   - `wait_handoff` 通过 `tokio::sync::watch` 挂起等待，用户点击 `Continue` 或 `Reclaim` 时即时唤醒。
 
 ### 5.5 `BridgeClient`
@@ -363,12 +365,12 @@ Active ──request_handoff──▶ WaitingForHuman ──Continue──▶ Ac
   - 连接 `chrome.runtime.connectNative("dev.octoii.browser")`，断线指数退避重连。
   - 维护 `leasedTabs: Map<number, LeaseMeta>`；启动时仅上报 `ExtensionHello`，**绝不**调用 `chrome.tabs.query({})` 向宿主张贴未授权标签页。
   - 处理 `open`：创建非激活标签页，将其归入折叠的 `"Octoii Agents"` Tab Group（`color: "blue"`, `collapsed: true`），并在该 tab 注册租约。
-  - 处理 `observe` / `act`：校验 `tabId` 在 `leasedTabs` 内，校验顶层文档的当前和待提交 URL，并将脚本操作约束到该文档 → 通过 `chrome.scripting.executeScript` 调用 `content-driver` 执行；截图通过 `chrome.tabs.captureVisibleTab`（仅在可见/聚焦时）采集并控大小。
+  - 处理 `observe` / `act`：校验 `tabId` 的租约、顶层文档的当前和待提交 URL，并将脚本操作约束到该文档 → 通过 `chrome.scripting.executeScript` 调用 `content-driver` 执行；截图通过 `chrome.tabs.captureVisibleTab` 在已由工具栏授予 `activeTab` 且仍保持聚焦的租约标签中采集并控大小。
   - 处理 `handoff.begin`：激活目标 tab、聚焦所在窗口、向页面注入顶部 Handoff Banner，并将用户点击的 `Continue` / `Reclaim` 回传给 `native-host`。
   - 监听 `chrome.tabs.onRemoved`：租约标签页关闭时立即上报 `TabClosed` 并撤销租约。
 - `extension/src/content-driver.ts`：
   - 为当前文档生成确定性 `A11yNode` 列表与稳定 `ref_id`（`e1..eN`），缓存 `Map<ref_id, WeakRef<Element>>`。
-  - 支持 `Click`、`Type`、`Press`、`Select`、`Hover`、`Scroll`、只读安全文本抽取。
+  - 支持 `Click`、`Type`、`Press`、`Select`、`Hover`、`Scroll`、只读安全文本抽取。磁盘上传、任意脚本、视口模拟和浏览器弹窗操作由 Host 提供。
   - 挂载 Shadow DOM 隔离的顶部 Handoff Banner（防页面 CSS 污染或遮挡）与 `Cite` 元素拾取器（悬停高亮，点击回传选择器、标签名、裁剪文本与边界框）。
 - `extension/popup.html` & `extension/src/popup.ts`：
   - 显示 `native-host` 连接状态与当前活跃的 Agent 标签页计数。
@@ -438,5 +440,5 @@ cargo test --workspace
 M4 额外通过：
 
 ```bash
-cd extension && npm ci && npm run build && npm run typecheck
+cd extension && npm ci && npm run build && npm run typecheck && npm test
 ```

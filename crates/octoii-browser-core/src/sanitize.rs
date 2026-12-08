@@ -39,7 +39,7 @@ const QUERY_KEYS: &[&str] = &[
 static INLINE_CREDENTIAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]+").expect("valid credential pattern"));
 static HEADER_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"(?im)\b(?:{})[ \t]*:[^\n]*", HEADERS.join("|"))).expect("valid header pattern"));
+    LazyLock::new(|| Regex::new(&format!(r#"(?im)\b(?:{})["']?[ \t]*:[^\n]*"#, HEADERS.join("|"))).expect("valid header pattern"));
 static INLINE_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>"']+"#).expect("valid URL pattern"));
 
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +134,8 @@ mod tests {
             300,
         );
         assert_eq!(text, "授权\n[REDACTED]\n[REDACTED]\nhttps://example.com/?code=%5BREDACTED%5D");
+        let (logged_json, _) = Sanitizer::sanitize_text(r#"{"Cookie": "hidden", "x":1}"#, 100);
+        assert!(!logged_json.contains("hidden"));
         assert_eq!(Sanitizer::sanitize_text("中间", 4), ("中".into(), true));
     }
 }

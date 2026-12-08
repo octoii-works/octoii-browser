@@ -51,6 +51,24 @@ async fn real_chromium_round_trip() {
     assert!(view.diagnostics.console.iter().any(|entry| entry.text == "[REDACTED]"));
     assert_eq!(view.screenshot.as_ref().unwrap().width, 1280);
     assert_eq!(view.screenshot.as_ref().unwrap().height, 800);
+    let password = view
+        .a11y
+        .iter()
+        .find(|node| node.role == "textbox" && node.name == "Password")
+        .unwrap();
+    assert!(matches!(
+        host.act(
+            &tab,
+            BrowserAction::Type {
+                ref_id: password.ref_id.clone(),
+                text: "test credential".into(),
+                clear_first: true,
+                submit: false,
+            }
+        )
+        .await,
+        Err(BrowserError::PolicyDenied(_))
+    ));
     let button = view.a11y.into_iter().find(|node| node.role == "button").unwrap();
     let click = BrowserAction::Click {
         ref_id: button.ref_id,
@@ -70,15 +88,7 @@ async fn real_chromium_round_trip() {
         .unwrap();
     assert!(updated.text.unwrap().contains("Clicked"));
     assert!(matches!(host.act(&tab, click).await, Err(BrowserError::StaleElementRef)));
-    let eval = |digest| BrowserAction::Eval {
-        script: "1 + 2".into(),
-        approval_digest: digest,
-    };
-    assert!(matches!(
-        host.act(&tab, eval(String::new())).await,
-        Err(BrowserError::EvalApprovalMismatch)
-    ));
-    assert_eq!(host.act(&tab, eval(eval_digest("1 + 2"))).await.unwrap().value.unwrap(), 3);
+    verify_eval_approval(&host, &tab).await;
     assert!(
         host.act(
             &tab,
@@ -97,6 +107,18 @@ async fn real_chromium_round_trip() {
     server.abort();
 }
 
+async fn verify_eval_approval(host: &HostBackend, tab: &octoii_browser_core::BrowserHandle) {
+    let eval = |digest| BrowserAction::Eval {
+        script: "1 + 2".into(),
+        approval_digest: digest,
+    };
+    assert!(matches!(
+        host.act(tab, eval(String::new())).await,
+        Err(BrowserError::EvalApprovalMismatch)
+    ));
+    assert_eq!(host.act(tab, eval(eval_digest("1 + 2"))).await.unwrap().value.unwrap(), 3);
+}
+
 async fn serve(listener: TcpListener, denied_url: String) {
     while let Ok((mut stream, _)) = listener.accept().await {
         let denied_url = denied_url.clone();
@@ -105,7 +127,7 @@ async fn serve(listener: TcpListener, denied_url: String) {
             let Ok(length) = stream.read(&mut request).await else { return };
             let request = String::from_utf8_lossy(&request[..length]);
             let page = format!(
-                r#"<!doctype html><title>Fixture</title><button onclick="document.querySelector('output').textContent='Clicked'">Activate</button><output>Ready</output><img src="{denied_url}" alt=""><script>console.log('Authorization: private')</script>"#
+                r#"<!doctype html><title>Fixture</title><button onclick="document.querySelector('output').textContent='Clicked'">Activate</button><output>Ready</output><form><label for="secret">Password</label><input type="password" id="secret"></form><img src="{denied_url}" alt=""><script>console.log('Authorization: private')</script>"#
             );
             let response = if request.starts_with("GET /redirect ") {
                 format!("HTTP/1.1 302 Found\r\nLocation: {denied_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")

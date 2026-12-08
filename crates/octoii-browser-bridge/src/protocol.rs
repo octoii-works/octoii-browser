@@ -176,10 +176,11 @@ pub(crate) struct BeginParams {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ValidateParams {
-    pub(crate) tab_id: Option<i64>,
-    pub(crate) url: String,
+#[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ValidateParams {
+    Granted { url: String },
+    Lending { url: String },
+    Tab { tab_id: i64, url: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

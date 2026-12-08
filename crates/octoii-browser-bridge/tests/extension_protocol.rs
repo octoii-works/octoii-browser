@@ -1,0 +1,152 @@
+use std::{collections::BTreeSet, fs, path::Path};
+
+use octoii_browser_bridge::{
+    BRIDGE_MAX_FRAME, BridgeEvent, BridgeFrame, BridgeMethod, EXTENSION_MAX_FRAME, PROTOCOL_VERSION, Selection, read_frame, write_frame,
+};
+use octoii_browser_core::{BrowserError, HandoffResolution};
+use serde_json::{Value, json};
+
+fn extension_file(path: &str) -> String {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    fs::read_to_string(workspace.join("extension").join(path)).unwrap()
+}
+
+#[test]
+fn manifest_requests_exactly_the_reviewed_permissions() {
+    let manifest: Value = serde_json::from_str(&extension_file("manifest.json")).unwrap();
+    assert_eq!(manifest["manifest_version"], 3);
+    let permissions = manifest["permissions"].as_array().unwrap();
+    let actual: BTreeSet<_> = permissions.iter().map(|permission| permission.as_str().unwrap()).collect();
+    assert_eq!(
+        actual,
+        BTreeSet::from(["activeTab", "nativeMessaging", "scripting", "storage", "tabGroups", "tabs"])
+    );
+    assert_eq!(permissions.len(), actual.len());
+    assert_eq!(manifest["optional_host_permissions"], json!(["https://*/*", "http://*/*"]));
+    for key in [
+        "host_permissions",
+        "optional_permissions",
+        "content_scripts",
+        "externally_connectable",
+        "web_accessible_resources",
+        "content_security_policy",
+    ] {
+        assert!(manifest.get(key).is_none(), "unexpected manifest key {key}");
+    }
+    assert_eq!(
+        manifest["background"],
+        json!({"service_worker":"dist/background.js","type":"module"})
+    );
+    assert_eq!(manifest["action"]["default_popup"], "popup.html");
+}
+
+#[tokio::test]
+async fn extension_and_rust_share_protocol_constants_and_wire_names() {
+    let source = extension_file("src/protocol.ts");
+    let literal = source
+        .split_once("export const WIRE = ")
+        .unwrap()
+        .1
+        .split_once(" as const;")
+        .unwrap()
+        .0;
+    let wire: Value = serde_json::from_str(literal).unwrap();
+    assert_eq!(wire["host"], "dev.octoii.browser");
+    assert_eq!(wire["version"], PROTOCOL_VERSION);
+    assert_eq!(wire["extension_max_frame"], EXTENSION_MAX_FRAME);
+    assert_eq!(wire["bridge_max_frame"], BRIDGE_MAX_FRAME);
+    let methods = [
+        BridgeMethod::Open,
+        BridgeMethod::Observe,
+        BridgeMethod::Act,
+        BridgeMethod::HandoffBegin,
+        BridgeMethod::HandoffWait,
+        BridgeMethod::Close,
+        BridgeMethod::Release,
+        BridgeMethod::List,
+        BridgeMethod::ValidateUrl,
+    ];
+    assert_eq!(wire["methods"], json!(methods));
+    let events = sample_events();
+    let names: Vec<_> = events
+        .iter()
+        .map(|event| serde_json::to_value(event).unwrap()["kind"].take())
+        .collect();
+    assert_eq!(wire["events"], json!(names));
+
+    let request = BridgeFrame::Request {
+        id: 7,
+        method: BridgeMethod::ValidateUrl,
+        params: json!({
+            "scope":"tab","tab_id":31,"url":"https://example.com",
+        }),
+    };
+    let reply = BridgeFrame::Response {
+        id: 7,
+        ok: false,
+        result: None,
+        error: Some(BrowserError::TabNotLeased),
+    };
+    frame_matches(
+        &request,
+        json!({
+            "type":"request","id":7,"method":"validate.url",
+            "params":{"scope":"tab","tab_id":31,"url":"https://example.com"},
+        }),
+    )
+    .await;
+    frame_matches(
+        &reply,
+        json!({"type":"response","id":7,"ok":false,"error":{"code":"tab_not_leased"}}),
+    )
+    .await;
+    frame_matches(
+        &BridgeFrame::Event { event: events[6].clone() },
+        json!({
+            "type":"event","event":{"kind":"handoff_resolved","tab_id":31,"handoff_id":"grant",
+            "resolution":"continue","url":"https://example.com"},
+        }),
+    )
+    .await;
+}
+
+async fn frame_matches(frame: &BridgeFrame, expected: Value) {
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, frame, EXTENSION_MAX_FRAME).await.unwrap();
+    let payload: Value = serde_json::from_slice(&bytes[4..]).unwrap();
+    assert_eq!(payload, expected);
+    let read = read_frame(&mut bytes.as_slice(), BRIDGE_MAX_FRAME).await.unwrap().unwrap();
+    assert_eq!(serde_json::to_value(read).unwrap(), expected);
+}
+
+fn sample_events() -> [BridgeEvent; 8] {
+    let url = || "https://example.com".to_owned();
+    [
+        BridgeEvent::ExtensionHello {
+            version: PROTOCOL_VERSION,
+            allowed_origins: vec![url()],
+        },
+        BridgeEvent::PolicyChanged {
+            allowed_origins: vec![url()],
+        },
+        BridgeEvent::TabLent { tab_id: 31, url: url() },
+        BridgeEvent::TabReclaimed { tab_id: 31 },
+        BridgeEvent::TabClosed { tab_id: 31 },
+        BridgeEvent::TabNavigated { tab_id: 31, url: url() },
+        BridgeEvent::HandoffResolved {
+            tab_id: 31,
+            handoff_id: "grant".into(),
+            resolution: HandoffResolution::Continue,
+            url: Some(url()),
+        },
+        BridgeEvent::CiteSelected {
+            tab_id: 31,
+            selection: Selection {
+                selector: "#item".into(),
+                tag_name: "div".into(),
+                text: "example".into(),
+                bounds: [0.0; 4],
+            },
+        },
+    ]
+}

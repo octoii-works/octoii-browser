@@ -222,8 +222,8 @@ impl Session {
             let leases = self.leases.lock().expect("tab leases");
             let lease = leases.tab(tab_id)?;
             lease.check_origin(&origin)?;
-            if let TabLeaseKind::UserLent { origin } = &lease.kind {
-                policy.allowed_origins.push(origin.ascii_serialization().parse()?);
+            if matches!(lease.kind, TabLeaseKind::UserLent) {
+                policy.allowed_origins.push(lease.origin.ascii_serialization().parse()?);
             }
         } else if matches!(scope, Scope::Lending) {
             policy.allowed_origins.push(origin.ascii_serialization().parse()?);
@@ -252,8 +252,11 @@ impl Session {
     }
 
     async fn validate(&self, params: Value) -> Result<Value, BrowserError> {
-        let ValidateParams { tab_id, url } = decode(params)?;
-        let scope = tab_id.map_or(Scope::Granted, Scope::Tab);
+        let (scope, url) = match decode(params)? {
+            ValidateParams::Granted { url } => (Scope::Granted, url),
+            ValidateParams::Lending { url } => (Scope::Lending, url),
+            ValidateParams::Tab { tab_id, url } => (Scope::Tab(tab_id), url),
+        };
         let url = self.checked_url(&url, scope).await?;
         encode(url.origin().ascii_serialization())
     }
@@ -359,15 +362,22 @@ impl Session {
         if let Some(viewport) = request.viewport {
             viewport.validate()?;
         }
-        request.url = self.checked_url(&request.url, Scope::Granted).await?.into();
+        let expected = self.checked_url(&request.url, Scope::Granted).await?;
+        request.url = expected.as_str().into();
         request.label = request.label.map(|label| Sanitizer::sanitize_text(&label, 256).0);
         let ttl = request.idle_ttl_secs;
         let opened: OpenedTab = decode(self.native(BridgeMethod::Open, request).await?)?;
-        if opened.group_id < 0 || self.checked_url(&opened.url, Scope::Granted).await.is_err() {
+        let final_url = self.checked_url(&opened.url, Scope::Granted).await;
+        if opened.group_id < 0 || !final_url.is_ok_and(|url| url.origin() == expected.origin()) {
             let _ = self.native(BridgeMethod::Close, TabParams { tab_id: opened.tab_id }).await;
             return Err(BrowserError::PolicyDenied("new tab failed to acquire a lease".into()));
         }
-        encode(self.leases.lock().expect("tab leases").insert_agent(opened.tab_id, ttl)?)
+        encode(
+            self.leases
+                .lock()
+                .expect("tab leases")
+                .insert_agent(opened.tab_id, ttl, expected.origin())?,
+        )
     }
 
     async fn operation(&self, handle: &BrowserHandle) -> Result<(i64, tokio::sync::OwnedMutexGuard<()>), BrowserError> {
