@@ -71,7 +71,8 @@ function (view, maxBytes, scoped) {
     function md(node, depth) {
         if (node.nodeType === Node.TEXT_NODE) return nodeText(node, value => mdText(value.replace(/\s+/g, ' ')));
         if (skip(node, depth) || hidden(node) || secret(node) ||
-            ['NAV','HEADER','FOOTER','ASIDE','INPUT','TEXTAREA','SELECT'].includes(node.tagName)) return '';
+            ['INPUT','TEXTAREA','SELECT'].includes(node.tagName) ||
+            ((!scoped || depth > 0) && ['NAV','HEADER','FOOTER','ASIDE'].includes(node.tagName))) return '';
         if (node.matches('pre')) {
             const raw = (node.textContent ?? '').slice(0, remaining + 1);
             const fence = '`'.repeat(1 + Math.max(2, ...Array.from(raw.matchAll(/`+/g), m => Math.min(64, m[0].length))));

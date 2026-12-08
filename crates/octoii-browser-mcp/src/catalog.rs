@@ -126,7 +126,7 @@ impl Tool {
                 schema_for!(BrowserHandle),
             ),
             Self::Observe => (
-                "Read a page view, diagnostics, and optional screenshot.",
+                "Read a compact page view (default viewport tree, full_page, markdown, html, or minimal), diagnostics, and optional screenshot.",
                 schema_for!(Observe),
                 schema_for!(ObserveOutput),
             ),

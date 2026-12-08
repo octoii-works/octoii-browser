@@ -110,6 +110,20 @@ async fn verify_exports(host: &HostBackend, tab: &octoii_browser_core::BrowserHa
     ] {
         assert!(!markdown.contains(noise), "{noise}");
     }
+    let nav_markdown = host
+        .observe(
+            tab,
+            ObserveRequest {
+                view: ObserveView::Markdown,
+                root_selector: Some("nav".into()),
+                ..ObserveRequest::default()
+            },
+        )
+        .await
+        .unwrap()
+        .content
+        .unwrap();
+    assert!(nav_markdown.contains("nav-noise"), "{nav_markdown}");
     let html = host.observe(tab, request(ObserveView::Html)).await.unwrap().content.unwrap();
     assert!(html.contains("<main id=\"article\">"));
     for noise in [

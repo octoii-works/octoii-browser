@@ -11,6 +11,8 @@ use crate::page::{CdpPage, CdpTransport, Document, ElementRef, runtime_result};
 
 const SNAPSHOT_OBJECTS: &str = "octoii-snapshot";
 const RESOLVE_CONCURRENCY: usize = 16;
+const MAX_MEASURED_NODES: usize = 4_000;
+const MEASURE_BATCH: usize = 256;
 
 pub(crate) const OBSERVE_PAGE: &str = r"
     function(selector) {
@@ -137,8 +139,8 @@ impl<T: CdpTransport> CdpPage<T> {
         let mut refs = HashMap::new();
         let mut nodes = Vec::new();
         self.frame_tree(document, &mut nodes, &mut refs, request).await?;
-        // Visibility must be measured before applying the observation budget.
-        let (mut nodes, _) = compress_a11y(nodes, usize::MAX);
+        // Visibility must be measured before applying the observation budget, within a bounded ceiling.
+        let (mut nodes, mut pre_truncated) = compress_a11y(nodes, MAX_MEASURED_NODES);
         let geometry = self.measure_nodes(&nodes, &refs).await;
         let mut marks = Vec::new();
         for (node, measured) in nodes.iter_mut().zip(&geometry) {
@@ -157,6 +159,7 @@ impl<T: CdpTransport> CdpPage<T> {
                 });
         }
         let tree = render_compact(&nodes, request.view, request.max_nodes, request.max_content_bytes);
+        pre_truncated |= tree.truncated;
         let observed: HashSet<_> = tree.references.iter().map(String::as_str).collect();
         refs.retain(|reference, _| observed.contains(reference.as_str()));
         if request.screenshot.is_some_and(|shot| shot.annotate) {
@@ -169,7 +172,7 @@ impl<T: CdpTransport> CdpPage<T> {
         Ok(Snapshot {
             content: tree.content,
             refs,
-            truncated: tree.truncated,
+            truncated: pre_truncated,
             marks: json!(marks),
         })
     }
@@ -216,20 +219,22 @@ impl<T: CdpTransport> CdpPage<T> {
             return Vec::new();
         }
         let function = format!("function(...nodes){{const measure={ELEMENT_GEOMETRY};return nodes.map(node=>measure.call(node));}}");
-        let response = self
-            .call(
-                "Runtime.callFunctionOn",
-                json!({
-                    "executionContextId":context,"functionDeclaration":function,"arguments":arguments,"returnByValue":true,
-                }),
-            )
-            .await
-            .and_then(runtime_result);
-        if let Ok(Value::Array(values)) = response {
-            indices.into_iter().zip(values).collect()
-        } else {
-            Vec::new()
+        let mut results = Vec::with_capacity(indices.len());
+        for (index_chunk, arg_chunk) in indices.chunks(MEASURE_BATCH).zip(arguments.chunks(MEASURE_BATCH)) {
+            let response = self
+                .call(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "executionContextId":context,"functionDeclaration":function,"arguments":arg_chunk,"returnByValue":true,
+                    }),
+                )
+                .await
+                .and_then(runtime_result);
+            if let Ok(Value::Array(values)) = response {
+                results.extend(index_chunk.iter().copied().zip(values));
+            }
         }
+        results
     }
 
     async fn frame_tree(
