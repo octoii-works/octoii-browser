@@ -13,5 +13,16 @@ description = "Unified CLI, MCP server, Native Messaging host, and setup tool fo
 name = "octoii-browser"
 path = "src/main.rs"
 
+[dependencies]
+clap.workspace = true
+octoii-browser-bridge.workspace = true
+octoii-browser-cdp.workspace = true
+octoii-browser-core.workspace = true
+octoii-browser-mcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
 [lints]
 workspace = true
