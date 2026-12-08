@@ -12,6 +12,7 @@ description = "Pure-Rust browser automation contracts, OriginPolicy, and Sanitiz
 [dependencies]
 base64.workspace = true
 regex.workspace = true
+png.workspace = true
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, VecDeque},
-    io::Cursor,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -270,27 +269,7 @@ impl Tab {
             return Err(BrowserError::PayloadTooLarge);
         }
         let png_bytes = STANDARD.decode(encoded).map_err(|_| bad_response())?;
-        if png_bytes.len() > max {
-            return Err(BrowserError::PayloadTooLarge);
-        }
-        let mut reader = png::Decoder::new(Cursor::new(&png_bytes)).read_info().map_err(|_| bad_response())?;
-        let (width, height) = reader.info().size();
-        if width > 8192 || height > 8192 {
-            return Err(BrowserError::PayloadTooLarge);
-        }
-        let output_size = reader
-            .output_buffer_size()
-            .filter(|size| *size <= 128 * 1024 * 1024)
-            .ok_or(BrowserError::PayloadTooLarge)?;
-        reader.next_frame(&mut vec![0; output_size]).map_err(|_| bad_response())?;
-        reader.finish().map_err(|_| bad_response())?;
-        Ok(ScreenshotArtifact {
-            mime_type: "image/png".into(),
-            width,
-            height,
-            blake3_hex: blake3::hash(&png_bytes).to_hex().to_string(),
-            png_bytes,
-        })
+        ScreenshotArtifact::from_png(png_bytes, max)
     }
 
     pub(crate) fn event(&self, method: &str, params: &Value) {

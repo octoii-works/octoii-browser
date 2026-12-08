@@ -549,16 +549,25 @@ dependencies = [
 [[package]]
 name = "octoii-browser-bridge"
 version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.4.4",
+ "libc",
+ "octoii-browser-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
 
 [[package]]
 name = "octoii-browser-cdp"
 version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
- "blake3",
  "libc",
  "octoii-browser-core",
- "png",
  "reqwest",
  "serde",
  "serde_json",
@@ -577,6 +586,7 @@ version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "png",
  "regex",
  "serde",
  "serde_json",

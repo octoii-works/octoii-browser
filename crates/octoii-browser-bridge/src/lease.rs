@@ -1,0 +1,255 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use octoii_browser_core::{
+    BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, HandoffResolution, HandoffState, Sanitizer,
+};
+use tokio::{
+    sync::{Mutex, watch},
+    time::Instant,
+};
+use url::Origin;
+
+const DEFAULT_IDLE: Duration = Duration::from_mins(15);
+const DEFAULT_HANDOFF: Duration = Duration::from_mins(5);
+pub(crate) const MAX_HANDOFF_SECS: u64 = 3_600;
+
+#[derive(Debug)]
+pub(crate) enum TabLeaseKind {
+    AgentOwned { idle_ttl: Duration },
+    UserLent { origin: Origin },
+}
+
+#[derive(Debug)]
+pub(crate) struct TabLease {
+    pub(crate) handle: BrowserHandle,
+    pub(crate) kind: TabLeaseKind,
+    pub(crate) operations: Arc<Mutex<()>>,
+    state: watch::Sender<HandoffState>,
+    deadline: Option<Instant>,
+    last_used: Instant,
+}
+
+impl TabLease {
+    pub(crate) fn waiting(&self) -> bool {
+        matches!(*self.state.borrow(), HandoffState::WaitingForHuman { .. })
+    }
+
+    pub(crate) fn check_active(&self) -> Result<(), BrowserError> {
+        if self.waiting() {
+            Err(BrowserError::HandoffPending)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn expired(&self, now: Instant) -> bool {
+        if self.waiting() {
+            self.deadline.is_some_and(|deadline| deadline <= now)
+        } else {
+            matches!(self.kind, TabLeaseKind::AgentOwned { idle_ttl } if now.duration_since(self.last_used) >= idle_ttl)
+        }
+    }
+
+    pub(crate) fn state(&self) -> HandoffState {
+        self.state.borrow().clone()
+    }
+
+    pub(crate) fn check_origin(&self, origin: &Origin) -> Result<(), BrowserError> {
+        if let TabLeaseKind::UserLent { origin: lent } = &self.kind
+            && origin != lent
+        {
+            return Err(BrowserError::PolicyDenied("lent tab left its granted origin".into()));
+        }
+        Ok(())
+    }
+
+    fn touch(&mut self) {
+        self.last_used = Instant::now();
+    }
+}
+
+#[derive(Debug)]
+struct Resolved {
+    handle: BrowserHandle,
+    state: watch::Receiver<HandoffState>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TabLeaseTable {
+    by_tab: HashMap<i64, TabLease>,
+    revoked: VecDeque<Resolved>,
+}
+
+impl TabLeaseTable {
+    pub(crate) fn insert_agent(&mut self, tab_id: i64, ttl: Option<u64>) -> Result<BrowserHandle, BrowserError> {
+        let idle_ttl = ttl.map_or(DEFAULT_IDLE, |ttl| Duration::from_secs(ttl.clamp(1, 86_400)));
+        self.insert(tab_id, TabLeaseKind::AgentOwned { idle_ttl })
+    }
+
+    pub(crate) fn insert_lent(&mut self, tab_id: i64, origin: Origin) -> Result<BrowserHandle, BrowserError> {
+        self.insert(tab_id, TabLeaseKind::UserLent { origin })
+    }
+
+    fn insert(&mut self, tab_id: i64, kind: TabLeaseKind) -> Result<BrowserHandle, BrowserError> {
+        if tab_id < 0 || self.by_tab.contains_key(&tab_id) {
+            return Err(BrowserError::Protocol("invalid or already leased browser tab".into()));
+        }
+        let handle = BrowserHandle {
+            id: nonce()?,
+            location: BrowserLocation::UserBrowser,
+            target_id: tab_id.to_string(),
+            created_at_ms: now_ms(),
+        };
+        self.by_tab.insert(
+            tab_id,
+            TabLease {
+                handle: handle.clone(),
+                kind,
+                operations: Arc::new(Mutex::new(())),
+                state: watch::channel(HandoffState::Active).0,
+                deadline: None,
+                last_used: Instant::now(),
+            },
+        );
+        Ok(handle)
+    }
+
+    pub(crate) fn get(&self, handle: &BrowserHandle) -> Result<(i64, &TabLease), BrowserError> {
+        let id = handle.target_id.parse().map_err(|_| BrowserError::TabNotLeased)?;
+        let lease = self
+            .by_tab
+            .get(&id)
+            .filter(|lease| lease.handle == *handle)
+            .ok_or(BrowserError::TabNotLeased)?;
+        Ok((id, lease))
+    }
+
+    pub(crate) fn tab(&self, tab_id: i64) -> Result<&TabLease, BrowserError> {
+        self.by_tab.get(&tab_id).ok_or(BrowserError::TabNotLeased)
+    }
+
+    pub(crate) fn touch(&mut self, tab_id: i64) {
+        if let Some(lease) = self.by_tab.get_mut(&tab_id) {
+            lease.touch();
+        }
+    }
+
+    pub(crate) fn list(&self) -> Vec<BrowserHandle> {
+        let mut handles: Vec<_> = self.by_tab.values().map(|lease| lease.handle.clone()).collect();
+        handles.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        handles
+    }
+
+    pub(crate) fn begin(&mut self, tab_id: i64, request: HandoffRequest) -> Result<HandoffState, BrowserError> {
+        let lease = self.by_tab.get_mut(&tab_id).ok_or(BrowserError::TabNotLeased)?;
+        lease.check_active()?;
+        let timeout = request
+            .timeout_secs
+            .map_or(DEFAULT_HANDOFF, |seconds| Duration::from_secs(seconds.clamp(1, MAX_HANDOFF_SECS)));
+        let reason = match request.reason {
+            HandoffReason::Custom(reason) => HandoffReason::Custom(Sanitizer::sanitize_text(&reason, 256).0),
+            reason => reason,
+        };
+        let state = HandoffState::WaitingForHuman {
+            handoff_id: nonce()?,
+            reason,
+            instructions: Sanitizer::sanitize_text(&request.instructions, 2_048).0,
+            started_at_ms: now_ms(),
+        };
+        lease.deadline = Some(Instant::now() + timeout);
+        lease.state.send_replace(state.clone());
+        Ok(state)
+    }
+
+    pub(crate) fn wait(&self, handle: &BrowserHandle, handoff_id: &str) -> Result<watch::Receiver<HandoffState>, BrowserError> {
+        let state = if let Ok((_, lease)) = self.get(handle) {
+            lease.state.subscribe()
+        } else {
+            self.revoked
+                .iter()
+                .rev()
+                .find(|record| record.handle == *handle)
+                .ok_or(BrowserError::TabNotLeased)?
+                .state
+                .clone()
+        };
+        if state_id(&state.borrow()) != Some(handoff_id) {
+            return Err(BrowserError::HandleNotFound);
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn resolve(&mut self, tab_id: i64, id: &str, resolution: HandoffResolution) {
+        if self
+            .by_tab
+            .get(&tab_id)
+            .is_none_or(|lease| !lease.waiting() || state_id(&lease.state.borrow()) != Some(id))
+        {
+            return;
+        }
+        match resolution {
+            HandoffResolution::Continue => {
+                if let Some(lease) = self.by_tab.get_mut(&tab_id) {
+                    lease.deadline = None;
+                    lease.touch();
+                    lease.state.send_replace(HandoffState::Resumed {
+                        handoff_id: id.into(),
+                        resolved_at_ms: now_ms(),
+                    });
+                }
+            }
+            HandoffResolution::Reclaim => self.revoke(tab_id),
+        }
+    }
+
+    pub(crate) fn revoke(&mut self, tab_id: i64) {
+        if let Some(lease) = self.by_tab.remove(&tab_id)
+            && let Some(id) = state_id(&lease.state()).map(str::to_owned)
+        {
+            if lease.waiting() {
+                lease.state.send_replace(HandoffState::Reclaimed {
+                    handoff_id: id,
+                    resolved_at_ms: now_ms(),
+                });
+            }
+            if self.revoked.len() >= 256 {
+                self.revoked.pop_front();
+            }
+            self.revoked.push_back(Resolved {
+                handle: lease.handle,
+                state: lease.state.subscribe(),
+            });
+        }
+    }
+
+    pub(crate) fn expired(&self) -> Vec<i64> {
+        let now = Instant::now();
+        self.by_tab
+            .iter()
+            .filter_map(|(tab, lease)| lease.expired(now).then_some(*tab))
+            .collect()
+    }
+}
+
+pub(crate) fn state_id(state: &HandoffState) -> Option<&str> {
+    match state {
+        HandoffState::WaitingForHuman { handoff_id, .. }
+        | HandoffState::Resumed { handoff_id, .. }
+        | HandoffState::Reclaimed { handoff_id, .. } => Some(handoff_id),
+        HandoffState::Active => None,
+    }
+}
+
+fn nonce() -> Result<String, BrowserError> {
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).map_err(|_| BrowserError::Io("could not generate browser lease ID".into()))?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(random)))
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()).unwrap_or(u64::MAX)
+}

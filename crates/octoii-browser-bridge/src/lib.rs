@@ -1,2 +1,14 @@
-//! Chrome Native Messaging bridge, `0600` Unix Domain Socket daemon, Tab Lease table,
-//! and human `Handoff` state machine for driving a real daily Chromium browser.
+//! Native Messaging and same-user Unix-socket transport for explicitly leased Chromium tabs.
+
+mod client;
+mod daemon;
+mod lease;
+mod protocol;
+mod socket;
+
+pub use client::BridgeClient;
+pub use daemon::BridgeDaemon;
+pub use protocol::{
+    BRIDGE_MAX_FRAME, BridgeEvent, BridgeFrame, BridgeMethod, EXTENSION_MAX_FRAME, PROTOCOL_VERSION, Selection, read_frame, write_frame,
+};
+pub use socket::socket_path;

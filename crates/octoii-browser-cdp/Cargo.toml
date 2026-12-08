@@ -11,10 +11,8 @@ description = "Pure-Rust headless Chromium isolation launcher and pipe CDP clien
 
 [dependencies]
 base64.workspace = true
-blake3.workspace = true
 libc.workspace = true
 octoii-browser-core.workspace = true
-png.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

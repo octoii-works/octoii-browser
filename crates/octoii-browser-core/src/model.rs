@@ -161,6 +161,36 @@ pub struct ScreenshotArtifact {
     pub blake3_hex: String,
 }
 
+impl ScreenshotArtifact {
+    /// # Errors
+    /// Returns an error if the payload exceeds its budget or does not contain a valid PNG.
+    pub fn from_png(png_bytes: Vec<u8>, max_bytes: usize) -> Result<Self, BrowserError> {
+        if png_bytes.len() > max_bytes {
+            return Err(BrowserError::PayloadTooLarge);
+        }
+        let invalid = |_| BrowserError::Protocol("invalid PNG screenshot".into());
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+        let mut reader = decoder.read_info().map_err(invalid)?;
+        let (width, height) = reader.info().size();
+        if width > 8192 || height > 8192 {
+            return Err(BrowserError::PayloadTooLarge);
+        }
+        let output_size = reader
+            .output_buffer_size()
+            .filter(|size| *size <= 128 * 1024 * 1024)
+            .ok_or(BrowserError::PayloadTooLarge)?;
+        reader.next_frame(&mut vec![0; output_size]).map_err(invalid)?;
+        reader.finish().map_err(invalid)?;
+        Ok(Self {
+            mime_type: "image/png".into(),
+            width,
+            height,
+            blake3_hex: blake3::hash(&png_bytes).to_hex().to_string(),
+            png_bytes,
+        })
+    }
+}
+
 mod base64_bytes {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
