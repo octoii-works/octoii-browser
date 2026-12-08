@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     io,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -16,6 +17,7 @@ const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
 #[derive(Debug)]
 pub(crate) struct Downloads {
     directory: PathBuf,
+    scoped: bool,
     pending: Mutex<HashMap<String, Pending>>,
     frames: Mutex<HashMap<String, String>>,
 }
@@ -46,17 +48,36 @@ pub(crate) enum Update {
 }
 
 impl Downloads {
-    pub(crate) fn new(root: &Path) -> Result<Self, BrowserError> {
-        ensure_private_directory(root).map_err(download_io)?;
-        let root = root.join("downloads");
-        ensure_private_directory(&root).map_err(download_io)?;
-        let directory = tempfile::Builder::new()
-            .prefix("session-")
-            .tempdir_in(root)
-            .map_err(download_io)?
-            .keep();
+    pub(crate) fn explicit_directory(directory: &Path) -> Result<PathBuf, BrowserError> {
+        let directory = std::path::absolute(directory).map_err(download_io)?;
+        if directory.to_str().is_none() {
+            return Err(BrowserError::PolicyDenied("Host download directory must be UTF-8".into()));
+        }
+        ensure_private_directory(&directory).map_err(download_io)?;
+        let metadata = std::fs::symlink_metadata(&directory).map_err(download_io)?;
+        if metadata.mode() & 0o7777 != 0o700 {
+            return Err(download_io(io::ErrorKind::PermissionDenied.into()));
+        }
+        Ok(directory)
+    }
+
+    pub(crate) fn new(root: &Path, explicit: Option<&Path>) -> Result<Self, BrowserError> {
+        let directory = if let Some(directory) = explicit {
+            Self::explicit_directory(directory)?
+        } else {
+            ensure_private_directory(root).map_err(download_io)?;
+            let root = root.join("downloads");
+            ensure_private_directory(&root).map_err(download_io)?;
+            tempfile::Builder::new()
+                .prefix("session-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(root)
+                .map_err(download_io)?
+                .keep()
+        };
         Ok(Self {
             directory,
+            scoped: explicit.is_none(),
             pending: Mutex::default(),
             frames: Mutex::default(),
         })
@@ -167,6 +188,12 @@ impl Downloads {
 
 impl Drop for Downloads {
     fn drop(&mut self) {
+        if !self.scoped {
+            for guid in self.pending.get_mut().expect("Host downloads").keys() {
+                let _ = std::fs::remove_file(self.directory.join(guid).with_extension("crdownload"));
+            }
+            return;
+        }
         if let Ok(entries) = std::fs::read_dir(&self.directory) {
             for entry in entries.flatten() {
                 if entry.path().extension().is_some_and(|extension| extension == "crdownload") {
@@ -179,12 +206,18 @@ impl Drop for Downloads {
 }
 
 async fn artifact(path: &Path, filename: String) -> io::Result<DownloadArtifact> {
-    let metadata = tokio::fs::symlink_metadata(path).await?;
-    if !metadata.is_file() || metadata.len() > MAX_DOWNLOAD {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid has no arguments and no side effects.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != uid || metadata.nlink() != 1 || metadata.len() > MAX_DOWNLOAD {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let options = std::fs::OpenOptions::new().read(true).open(path)?;
-    let mut reader = tokio::fs::File::from_std(options).take(MAX_DOWNLOAD + 1);
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let mut reader = tokio::fs::File::from_std(file).take(MAX_DOWNLOAD + 1);
     let mut digest = blake3::Hasher::new();
     let mut buffer = vec![0; 32_768];
     let mut size = 0;
@@ -238,4 +271,28 @@ fn download_io(error: io::Error) -> BrowserError {
     let kind = error.kind();
     drop(error);
     BrowserError::Io(format!("could not initialize downloads ({kind})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_storage_requires_private_permissions_and_preserves_existing_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("downloads");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Downloads::new(root.path(), Some(&directory)).is_err());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&directory, &link).unwrap();
+        assert!(Downloads::new(root.path(), Some(&link)).is_err());
+        let existing = directory.join("existing.crdownload");
+        std::fs::write(&existing, b"existing file").unwrap();
+        let downloads = Downloads::new(root.path(), Some(&directory)).unwrap();
+        assert_eq!(downloads.path(), directory);
+        drop(downloads);
+        assert!(existing.is_file());
+    }
 }

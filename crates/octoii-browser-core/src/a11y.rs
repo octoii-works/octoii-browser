@@ -68,11 +68,22 @@ pub fn render_compact(nodes: &[A11yNode], view: ObserveView, max_nodes: usize, m
     let mut inside_modal = vec![false; nodes.len()];
     let mut inside_control = vec![false; nodes.len()];
     let mut depths = vec![0_usize; nodes.len()];
-    let mut count = 0;
-    for (index, node) in nodes.iter().enumerate() {
-        let parent = node.parent_index.filter(|parent| *parent < index);
+    let parents: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| node.parent_index.filter(|parent| *parent < index))
+        .collect();
+    for (index, parent) in parents.iter().copied().enumerate() {
         inside_modal[index] = Some(index) == modal || parent.is_some_and(|parent| inside_modal[parent]);
         inside_control[index] = parent.is_some_and(|parent| inside_control[parent] || nodes[parent].interactive);
+    }
+    let indices = (0..nodes.len())
+        .filter(|index| inside_modal[*index])
+        .chain((0..nodes.len()).filter(|index| !inside_modal[*index]));
+    let mut count = 0;
+    for index in indices {
+        let node = &nodes[index];
+        let parent = parents[index];
         let depth = parent.map_or(0, |parent| depths[parent] + usize::from(selected[parent]));
         depths[index] = depth;
         if !node.rendered

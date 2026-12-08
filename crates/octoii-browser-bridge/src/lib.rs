@@ -1,5 +1,6 @@
 //! Native Messaging and same-user Unix-socket transport for explicitly leased Chromium tabs.
 
+mod audit_log;
 mod client;
 mod daemon;
 mod grants;
@@ -7,6 +8,7 @@ mod lease;
 mod protocol;
 mod socket;
 
+pub use audit_log::JsonlAuditSink;
 pub use client::BridgeClient;
 pub use daemon::BridgeDaemon;
 pub use grants::OriginGrants;

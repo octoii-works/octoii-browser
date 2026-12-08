@@ -12,6 +12,7 @@ mod upload;
 use octoii_browser_core::BrowserError;
 use serde_json::Value;
 
+pub use host::quota::{TabQuota, TabSlot};
 pub use host::{HostBackend, HostOptions};
 pub use page::{CdpPage, CdpTransport, PageScope};
 pub use process::discover_chromium;

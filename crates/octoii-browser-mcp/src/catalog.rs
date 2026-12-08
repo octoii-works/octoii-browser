@@ -1,11 +1,14 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use octoii_browser_core::{
-    BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, ObserveRequest,
-    OpenRequest, PageView, Sanitizer, Viewport,
-};
+use octoii_browser_core::{BrowserAction, BrowserHandle, BrowserLocation, HandoffRequest, ObserveRequest, Viewport};
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+
+use crate::{
+    McpServer,
+    idempotency::valid_key,
+    observation::ObserveOutput,
+    response::{Budget, success, tool_error},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,47 +24,63 @@ fn empty_arguments() -> Value {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Open {
-    url: String,
-    location: Option<BrowserLocation>,
-    viewport: Option<Viewport>,
-    label: Option<String>,
-    idle_ttl_secs: Option<u64>,
-    owner_session: Option<String>,
+pub(crate) struct Open {
+    pub(crate) url: String,
+    pub(crate) location: Option<BrowserLocation>,
+    pub(crate) viewport: Option<Viewport>,
+    pub(crate) label: Option<String>,
+    pub(crate) idle_ttl_secs: Option<u64>,
+    pub(crate) owner_session: Option<String>,
+    #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._:-]+$"))]
+    pub(crate) idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Observe {
-    handle: BrowserHandle,
+pub(crate) struct Observe {
+    pub(crate) handle: BrowserHandle,
     #[serde(default)]
-    request: ObserveRequest,
+    pub(crate) request: ObserveRequest,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Act {
-    handle: BrowserHandle,
-    action: BrowserAction,
+pub(crate) struct Act {
+    pub(crate) handle: BrowserHandle,
+    pub(crate) action: BrowserAction,
+    #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9._:-]+$"))]
+    pub(crate) idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-enum Handoff {
+pub(crate) enum Handoff {
     Begin { handle: BrowserHandle, request: HandoffRequest },
     Wait { handle: BrowserHandle, handoff_id: String },
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Close {
+pub(crate) struct Close {
     handle: BrowserHandle,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct List {
+pub(crate) struct List {
     owner_session: Option<String>,
+}
+
+#[derive(JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CloseOutput {
+    pub(crate) closed: bool,
+}
+
+#[derive(JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListOutput {
+    pub(crate) handles: Vec<BrowserHandle>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,27 +107,59 @@ impl Tool {
         }
     }
 
+    const fn summary(self) -> &'static str {
+        match self {
+            Self::Open => "Opened the tab.",
+            Self::Observe => "Observed the page.",
+            Self::Act => "Completed the browser action.",
+            Self::Handoff => "Received the handoff state.",
+            Self::Close => "Closed or returned the tab.",
+            Self::List => "Listed visible tabs.",
+        }
+    }
+
     fn definition(self) -> Value {
-        let (description, schema) = match self {
-            Self::Open => ("Open a permitted URL and return a browser handle.", schema_for!(Open)),
+        let (description, input, output) = match self {
+            Self::Open => (
+                "Open a permitted URL and return a browser handle.",
+                schema_for!(Open),
+                schema_for!(BrowserHandle),
+            ),
             Self::Observe => (
-                "Read page text, compressed accessibility, viewport and diagnostics. A PNG can include element reference labels.",
+                "Read a page view, diagnostics, and optional screenshot.",
                 schema_for!(Observe),
+                schema_for!(ObserveOutput),
             ),
             Self::Act => (
                 "Apply a browser action or wait for a condition. Host Eval requires a script digest approved by the operator.",
                 schema_for!(Act),
+                schema_for!(octoii_browser_core::ActionResult),
             ),
             Self::Handoff => (
                 "Pause for human login, verification, payment or other assistance, or wait for a pending handoff.",
                 schema_for!(Handoff),
+                schema_for!(octoii_browser_core::HandoffState),
             ),
-            Self::Close => ("Close an agent-owned tab or return a borrowed tab.", schema_for!(Close)),
-            Self::List => ("List the tabs visible to this backend.", schema_for!(List)),
+            Self::Close => (
+                "Close an agent-owned tab or return a borrowed tab.",
+                schema_for!(Close),
+                schema_for!(CloseOutput),
+            ),
+            Self::List => ("List the tabs visible to this backend.", schema_for!(List), schema_for!(ListOutput)),
         };
-        let mut schema = schema.to_value();
-        schema["type"] = json!("object");
-        json!({"name":self.name(),"description":description,"inputSchema":schema})
+        let mut input = input.to_value();
+        input["type"] = json!("object");
+        let mut output = output.to_value();
+        output["type"] = json!("object");
+        json!({
+            "name": self.name(), "description": description, "inputSchema": input, "outputSchema": output,
+            "annotations": {
+                "readOnlyHint": matches!(self, Self::Observe | Self::List),
+                "destructiveHint": matches!(self, Self::Act | Self::Close),
+                "idempotentHint": matches!(self, Self::Observe | Self::Close | Self::List),
+                "openWorldHint": matches!(self, Self::Open | Self::Observe | Self::Act),
+            }
+        })
     }
 }
 
@@ -116,66 +167,36 @@ pub(crate) fn catalog() -> Vec<Value> {
     Tool::ALL.into_iter().map(Tool::definition).collect()
 }
 
-pub(crate) async fn call(backend: &dyn BrowserBackend, params: Value) -> Result<Value, &'static str> {
+pub(crate) async fn call(server: &McpServer, params: Value, budget: Budget) -> Result<Value, &'static str> {
     let ToolCall { name, arguments } = decode(params)?;
     let tool = Tool::ALL
         .into_iter()
         .find(|tool| tool.name() == name)
         .ok_or("Unknown browser tool")?;
+    let summary = tool.summary();
     let output = match tool {
         Tool::Open => {
-            let Open {
-                url,
-                location,
-                viewport,
-                label,
-                idle_ttl_secs,
-                owner_session,
-            } = decode(arguments)?;
-            let location = location.unwrap_or_else(|| backend.location());
-            if location == backend.location() {
-                backend
-                    .open(OpenRequest {
-                        url,
-                        location,
-                        viewport,
-                        label,
-                        idle_ttl_secs,
-                        owner_session,
-                    })
-                    .await
-                    .and_then(text)
-            } else {
-                Err(BrowserError::PolicyDenied(
-                    "requested backend is not available in this MCP session".into(),
-                ))
-            }
+            let input: Open = decode(arguments)?;
+            validate_key(input.idempotency_key.as_deref())?;
+            server.open(input).await.and_then(|output| success(summary, output))
         }
-        Tool::Observe => {
-            let Observe { handle, request } = decode(arguments)?;
-            backend.observe(&handle, request.bounded()).await.and_then(observation)
-        }
+        Tool::Observe => server.observe(decode(arguments)?, budget, summary).await,
         Tool::Act => {
-            let Act { handle, action } = decode(arguments)?;
-            match action.validate() {
-                Ok(()) => backend.act(&handle, action).await.and_then(text),
-                Err(error) => Err(error),
-            }
+            let input: Act = decode(arguments)?;
+            validate_key(input.idempotency_key.as_deref())?;
+            server.act(input).await.and_then(|output| success(summary, output))
         }
-        Tool::Handoff => match decode(arguments)? {
-            Handoff::Begin { handle, request } => backend.request_handoff(&handle, request).await.and_then(text),
-            Handoff::Wait { handle, handoff_id } => backend.wait_handoff(&handle, &handoff_id).await.and_then(text),
-        },
+        Tool::Handoff => server.handoff(decode(arguments)?).await.and_then(|output| success(summary, output)),
         Tool::Close => {
             let Close { handle } = decode(arguments)?;
-            backend.close(&handle).await.and_then(|()| text(json!({"closed":true})))
+            server.close(&handle).await.and_then(|output| success(summary, output))
         }
         Tool::List => {
             let List { owner_session } = decode(arguments)?;
-            backend
+            server
                 .list(owner_session.as_deref())
                 .await
-                .and_then(|handles| text(json!({"handles":handles})))
+                .and_then(|output| success(summary, output))
         }
     };
     Ok(output.unwrap_or_else(|error| tool_error(&error)))
@@ -185,55 +206,10 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, &'static str> {
     serde_json::from_value(value).map_err(|_| "Invalid browser tool parameters")
 }
 
-fn text(value: impl Serialize) -> Result<Value, BrowserError> {
-    let structured = serde_json::to_value(value).map_err(|_| format_error())?;
-    Ok(text_value(structured))
-}
-
-fn text_value(structured: Value) -> Value {
-    let mut response = json!({
-        "content":[{"type":"text","text":structured.to_string()}],
-        "isError":false,
-    });
-    response["structuredContent"] = structured;
-    response
-}
-
-fn observation(mut page: PageView) -> Result<Value, BrowserError> {
-    let screenshot = page.screenshot.take();
-    let mut value = serde_json::to_value(page).map_err(|_| format_error())?;
-    if let Some(screenshot) = screenshot {
-        value["screenshot"] = json!({
-            "mime_type":screenshot.mime_type,"width":screenshot.width,"height":screenshot.height,
-            "blake3_hex":screenshot.blake3_hex,
-        });
-        let mut output = text_value(value);
-        let content = output["content"].as_array_mut().ok_or_else(format_error)?;
-        content.push(json!({"type":"image","data":STANDARD.encode(screenshot.image_bytes),"mimeType":screenshot.mime_type}));
-        Ok(output)
+fn validate_key(key: Option<&str>) -> Result<(), &'static str> {
+    if key.is_none_or(valid_key) {
+        Ok(())
     } else {
-        Ok(text_value(value))
+        Err("Invalid idempotency_key")
     }
-}
-
-fn tool_error(error: &BrowserError) -> Value {
-    let code = serde_json::to_value(error)
-        .ok()
-        .and_then(|value| value["code"].as_str().map(str::to_owned));
-    let message = Sanitizer::sanitize_text(&error.to_string(), 2_048).0;
-    let mut payload = json!({"error":{"code":code,"message":message}});
-    if let BrowserError::HandoffRequired(reason) = error {
-        let reason = match reason {
-            HandoffReason::Custom(reason) => HandoffReason::Custom(Sanitizer::sanitize_text(reason, 256).0),
-            reason => reason.clone(),
-        };
-        payload["error"]["reason"] = json!(reason);
-    }
-    let mut response = text_value(payload);
-    response["isError"] = json!(true);
-    response
-}
-
-fn format_error() -> BrowserError {
-    BrowserError::Protocol("could not format MCP tool response".into())
 }

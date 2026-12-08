@@ -269,7 +269,12 @@ impl<T: CdpTransport> CdpPage<T> {
             .collect();
         for entry in ax {
             let index = nodes.len();
-            let reference = format!("e{}-{}", document.epoch, index + 1);
+            let mut candidate = candidate(entry, &indices);
+            let reference = if candidate.node.interactive {
+                format!("e{}-{}", document.epoch, index + 1)
+            } else {
+                format!("node-{index}")
+            };
             if let Some(backend_id) = entry["backendDOMNodeId"].as_u64() {
                 refs.insert(
                     reference.clone(),
@@ -280,25 +285,26 @@ impl<T: CdpTransport> CdpPage<T> {
                     },
                 );
             }
-            nodes.push(candidate(entry, reference, &indices));
+            candidate.node.ref_id = reference;
+            nodes.push(candidate);
         }
         Ok(())
     }
 }
 
-fn candidate(entry: &Value, reference: String, indices: &HashMap<&str, usize>) -> A11yCandidate {
+fn candidate(entry: &Value, indices: &HashMap<&str, usize>) -> A11yCandidate {
     let clean = |value: &Value| value.as_str().map(|text| Sanitizer::sanitize_text(text, 2_048).0);
     let property = |name: &str| {
         entry["properties"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|property| property["name"] == name && property["value"]["value"] == true)
+            .any(|property| property["name"] == name && (property["value"]["value"] == true || property["value"]["value"] == "true"))
     };
     let disabled = property("disabled");
     let role = clean(&entry["role"]["value"]).unwrap_or_default();
     let interactive = !disabled
-        && (property("focusable")
+        && (property("focusable") && !matches!(role.as_str(), "RootWebArea" | "dialog" | "document" | "region" | "heading" | "main")
             || matches!(
                 role.as_str(),
                 "button" | "link" | "checkbox" | "radio" | "combobox" | "menuitem" | "textbox"
@@ -306,7 +312,7 @@ fn candidate(entry: &Value, reference: String, indices: &HashMap<&str, usize>) -
     A11yCandidate {
         ignored: entry["ignored"] == true,
         node: A11yNode {
-            ref_id: reference,
+            ref_id: String::new(),
             role,
             name: clean(&entry["name"]["value"]).unwrap_or_default(),
             value: clean(&entry["value"]["value"]),

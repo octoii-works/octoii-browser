@@ -14,7 +14,8 @@ function (view, maxBytes, scoped) {
     const hidden = element => element.hidden || element.getAttribute('aria-hidden') === 'true' ||
         getComputedStyle(element).display === 'none' || getComputedStyle(element).visibility !== 'visible' ||
         getComputedStyle(element).opacity === '0';
-    const secret = element => element.type === 'password' ||
+    const secret = element => ['password','hidden'].includes(element.type) ||
+        /(?:^|[-_])(?:csrf|xsrf|otp|token|secret|password|authorization)(?:$|[-_])/i.test(element.name ?? '') ||
         (element.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/).some(token =>
             ['current-password','new-password','one-time-code'].includes(token) || token.startsWith('cc-')
         );
@@ -79,10 +80,12 @@ function (view, maxBytes, scoped) {
             return output.join('');
         }
         if (node.matches('table')) {
+            if (node.rows.length > 100) truncated = true;
             const rows = Array.from(node.rows).slice(0, 100);
             const output = [];
             for (const [index, row] of rows.entries()) {
                 if (remaining === 0) { truncated = true; break; }
+                if (row.cells.length > 32) truncated = true;
                 const cells = Array.from(row.cells).slice(0, 32).map(cell => children(cell, depth, md).trim());
                 if (cells.length === 0) continue;
                 append(output, '\n| ' + cells.join(' | ') + ' |');

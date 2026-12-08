@@ -1,4 +1,4 @@
-use std::os::unix::fs::PermissionsExt;
+use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use octoii_browser_cdp::{HostBackend, HostOptions, UploadPolicy, discover_chromium};
@@ -10,7 +10,185 @@ use sha1::{Digest as _, Sha1};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::{Mutex, Semaphore},
+    time::timeout,
 };
+
+static CHROMIUM: Mutex<()> = Mutex::const_new(());
+
+#[derive(Debug)]
+struct SlowPage {
+    requested: Semaphore,
+    respond: Semaphore,
+}
+
+#[tokio::test]
+async fn real_chromium_recovers_a_slot_after_open_is_cancelled() {
+    let Some(binary) = discover_chromium() else {
+        eprintln!("SKIP real Chromium cancellation test: no browser executable found");
+        return;
+    };
+    let _chromium = CHROMIUM.lock().await;
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = site.local_addr().unwrap().port();
+    let slow = Arc::new(SlowPage {
+        requested: Semaphore::new(0),
+        respond: Semaphore::new(0),
+    });
+    let server = tokio::spawn(fixture(site, Some(slow.clone())));
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut policy = OriginPolicy::default();
+    policy.allowed_loopback_ports.insert(port);
+    let host = Arc::new(
+        HostBackend::with_binary(
+            &binary,
+            policy,
+            HostOptions {
+                data_directory: root.path().into(),
+                max_tabs_per_session: 1,
+                ..HostOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    let request = |path: &str| OpenRequest {
+        url: format!("http://127.0.0.1:{port}{path}"),
+        location: BrowserLocation::Host,
+        viewport: None,
+        label: None,
+        idle_ttl_secs: None,
+        owner_session: Some("cancelled".into()),
+    };
+    let opening = {
+        let host = host.clone();
+        let request = request("/slow");
+        tokio::spawn(async move { host.open(request).await })
+    };
+    timeout(Duration::from_secs(5), slow.requested.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    assert!(matches!(
+        host.open(request("/session")).await,
+        Err(BrowserError::PolicyDenied(reason)) if reason == "session tab quota exceeded"
+    ));
+    opening.abort();
+    assert!(opening.await.unwrap_err().is_cancelled());
+    slow.respond.add_permits(1);
+    assert_eq!(host.close_session_tabs("cancelled").await.unwrap(), 0);
+    assert_eq!(host.list(None).await.unwrap(), Vec::new());
+    host.open(request("/session")).await.unwrap();
+    host.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn real_chromium_enforces_owner_quotas_and_stores_private_downloads() {
+    let Some(binary) = discover_chromium() else {
+        eprintln!("SKIP real Chromium owner quota test: no browser executable found");
+        return;
+    };
+    let _chromium = CHROMIUM.lock().await;
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = site.local_addr().unwrap().port();
+    let server = tokio::spawn(fixture(site, None));
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = root.path().join("custom-downloads");
+    let mut policy = OriginPolicy::default();
+    policy.allowed_loopback_ports.insert(port);
+    let host = HostBackend::with_binary(
+        &binary,
+        policy,
+        HostOptions {
+            data_directory: root.path().into(),
+            download_directory: Some(directory.clone()),
+            max_tabs_per_session: 2,
+            ..HostOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777, 0o700);
+    let request = |owner: Option<&str>| OpenRequest {
+        url: format!("http://127.0.0.1:{port}/actions"),
+        location: BrowserLocation::Host,
+        viewport: None,
+        label: None,
+        idle_ttl_secs: None,
+        owner_session: owner.map(str::to_owned),
+    };
+    let alpha = Some("alpha");
+    let (first, second, third) = tokio::join!(host.open(request(alpha)), host.open(request(alpha)), host.open(request(alpha)));
+    let tabs: Vec<_> = [first, second, third]
+        .into_iter()
+        .filter_map(|result| match result {
+            Ok(tab) => Some(tab),
+            Err(BrowserError::PolicyDenied(reason)) => {
+                assert_eq!(reason, "session tab quota exceeded");
+                None
+            }
+            Err(error) => panic!("{error}"),
+        })
+        .collect();
+    let [parent, spare] = tabs.as_slice() else {
+        panic!("expected two tabs")
+    };
+    let beta = host.open(request(Some("beta"))).await.unwrap();
+    let (unowned, _) = tokio::try_join!(host.open(request(None)), host.open(request(None))).unwrap();
+    assert!(matches!(host.open(request(None)).await, Err(BrowserError::PolicyDenied(_))));
+    assert_eq!(host.list(Some("alpha")).await.unwrap().len(), 2);
+    assert_eq!(host.list(Some("beta")).await.unwrap(), vec![beta.clone()]);
+
+    let mut forged = parent.clone();
+    forged.owner_session = Some("beta".into());
+    assert!(matches!(
+        host.observe(&forged, ObserveRequest::default()).await,
+        Err(BrowserError::PolicyDenied(reason)) if reason == "tab belongs to another session"
+    ));
+    assert!(matches!(host.close(&forged).await, Err(BrowserError::PolicyDenied(_))));
+    let view = host.observe(parent, ObserveRequest::default()).await.unwrap();
+    let click = BrowserAction::Click {
+        ref_id: reference(view.content.as_deref().unwrap(), "Popup"),
+        button: MouseButton::Left,
+        click_count: 1,
+    };
+    assert!(host.act(parent, click.clone()).await.unwrap().spawned_handle.is_none());
+    assert_eq!(host.list(Some("alpha")).await.unwrap().len(), 2);
+    host.close(spare).await.unwrap();
+    let popup = host.act(parent, click).await.unwrap().spawned_handle.unwrap();
+    assert_eq!(popup.owner_session.as_deref(), alpha);
+    assert!(host.list(alpha).await.unwrap().contains(&popup));
+    assert!(matches!(host.open(request(alpha)).await, Err(BrowserError::PolicyDenied(_))));
+
+    let result = host
+        .act(
+            &beta,
+            BrowserAction::Navigate {
+                url: format!("http://127.0.0.1:{port}/download"),
+            },
+        )
+        .await
+        .unwrap();
+    let download = result.download.unwrap();
+    let path = std::path::Path::new(&download.path);
+    assert_eq!(path.parent().unwrap().canonicalize().unwrap(), directory.canonicalize().unwrap());
+    assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read(path).unwrap(), b"download body");
+
+    assert_eq!(host.close_session_tabs("alpha").await.unwrap(), 2);
+    assert_eq!(host.close_session_tabs("alpha").await.unwrap(), 0);
+    assert_eq!(host.list(alpha).await.unwrap(), Vec::new());
+    let remaining = host.list(None).await.unwrap();
+    assert_eq!(remaining.len(), 3);
+    assert!(remaining.contains(&beta));
+    assert!(remaining.contains(&unowned));
+    host.open(request(alpha)).await.unwrap();
+    host.shutdown().await;
+    assert!(path.exists());
+    server.abort();
+}
 
 #[tokio::test]
 async fn real_chromium_preserves_browser_sessions_and_isolates_contexts() {
@@ -18,9 +196,10 @@ async fn real_chromium_preserves_browser_sessions_and_isolates_contexts() {
         eprintln!("SKIP real Chromium session test: no browser executable found");
         return;
     };
+    let _chromium = CHROMIUM.lock().await;
     let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = site.local_addr().unwrap().port();
-    let server = tokio::spawn(fixture(site));
+    let server = tokio::spawn(fixture(site, None));
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let url = format!("http://127.0.0.1:{port}");
@@ -163,8 +342,9 @@ async fn exercise_upload(host: &HostBackend, request: OpenRequest, file: &std::p
     assert!(view.content.unwrap().contains("approved.txt"));
 }
 
-async fn fixture(site: TcpListener) {
+async fn fixture(site: TcpListener, slow: Option<Arc<SlowPage>>) {
     while let Ok((mut stream, _)) = site.accept().await {
+        let slow = slow.clone();
         tokio::spawn(async move {
             let mut bytes = Vec::new();
             while !bytes.ends_with(b"\r\n\r\n") && bytes.len() < 65_536 {
@@ -191,6 +371,12 @@ async fn fixture(site: TcpListener) {
                     "Set-Cookie: fixture=cookie-value; Max-Age=1200; Path=/; HttpOnly\r\n",
                     "Login fixture",
                 )
+            } else if request.starts_with("get /slow ")
+                && let Some(slow) = slow
+            {
+                slow.requested.add_permits(1);
+                slow.respond.acquire().await.unwrap().forget();
+                ("text/html", "", "Slow fixture")
             } else if request.starts_with("get /actions ") {
                 (
                     "text/html",

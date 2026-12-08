@@ -36,8 +36,8 @@ async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
     let file = root.path().join("fixture.txt");
     fs::write(&file, "upload integration fixture").unwrap();
     let uploads = UploadPolicy::new(&[root.path().to_owned()]).unwrap();
-    let daemon = BridgeDaemon::bind(&socket, OriginPolicy::default(), uploads).unwrap();
-    assert!(BridgeDaemon::bind(&socket, OriginPolicy::default(), UploadPolicy::default()).is_err());
+    let daemon = BridgeDaemon::bind(&socket, OriginPolicy::default(), uploads, 8).unwrap();
+    assert!(BridgeDaemon::bind(&socket, OriginPolicy::default(), UploadPolicy::default(), 8).is_err());
     assert_eq!(fs::metadata(&socket).unwrap().permissions().mode() & 0o777, 0o600);
     let grants = daemon.origin_grants();
     let (native, browser) = duplex(65_536);
@@ -105,13 +105,109 @@ async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
 }
 
 #[tokio::test]
+async fn bridge_quotas_isolate_owners_count_popups_and_recover_reclaimed_slots() {
+    let root = tempfile::Builder::new().prefix("ob-").tempdir_in("/tmp").unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.path().join("bridge.sock");
+    assert!(BridgeDaemon::bind(&path, OriginPolicy::default(), UploadPolicy::default(), 33).is_err());
+    let daemon = BridgeDaemon::bind(&path, OriginPolicy::default(), UploadPolicy::default(), 2).unwrap();
+    let (native, browser) = duplex(8192);
+    let (input, output) = split(native);
+    let service = tokio::spawn(daemon.serve(input, output));
+    let (events, incoming) = mpsc::channel(8);
+    let (notices, mut seen) = mpsc::channel(8);
+    let extension = tokio::spawn(mock_extension(browser, incoming, notices));
+    let agent = BridgeClient::new(path);
+    timeout(Duration::from_secs(2), async {
+        while agent.ready().await.is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let request = |owner: Option<&str>| OpenRequest {
+        url: LOOPBACK.into(),
+        location: BrowserLocation::UserBrowser,
+        viewport: None,
+        label: None,
+        idle_ttl_secs: None,
+        owner_session: owner.map(str::to_owned),
+    };
+    let alpha = Some("alpha");
+    let (a, b, c) = tokio::join!(agent.open(request(alpha)), agent.open(request(alpha)), agent.open(request(alpha)));
+    let tabs: Vec<_> = [a, b, c]
+        .into_iter()
+        .filter_map(|result| match result {
+            Ok(tab) => Some(tab),
+            Err(BrowserError::PolicyDenied(reason)) => {
+                assert_eq!(reason, "session tab quota exceeded");
+                None
+            }
+            Err(error) => panic!("{error}"),
+        })
+        .collect();
+    let [parent, spare] = tabs.as_slice() else {
+        panic!("expected two tabs")
+    };
+    let beta = agent.open(request(Some("beta"))).await.unwrap();
+    let mut forged = parent.clone();
+    forged.owner_session = None;
+    assert!(matches!(
+        agent.observe(&forged, ObserveRequest::default()).await,
+        Err(BrowserError::PolicyDenied(reason)) if reason == "tab belongs to another session"
+    ));
+    assert_eq!(agent.list(Some("beta")).await.unwrap(), vec![beta]);
+    let opener = parent.target_id.parse().unwrap();
+    events.send(FixtureEvent::Adopt { id: 70, opener }).await.unwrap();
+    assert_eq!(timeout(Duration::from_secs(2), seen.recv()).await.unwrap(), Some(70));
+    assert_eq!(agent.list(alpha).await.unwrap().len(), 2);
+
+    agent.close(spare).await.unwrap();
+    assert_eq!(seen.recv().await, spare.target_id.parse().ok());
+    events.send(FixtureEvent::Adopt { id: 71, opener }).await.unwrap();
+    let popup = wait_for_lease(&agent, 71).await;
+    assert_eq!(popup.owner_session.as_deref(), alpha);
+    assert!(agent.list(alpha).await.unwrap().contains(&popup));
+
+    events.send(FixtureEvent::ReclaimTab(71)).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while agent.list(alpha).await.unwrap().contains(&popup) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        agent
+            .act(
+                parent,
+                BrowserAction::Resize {
+                    viewport: Viewport::default(),
+                },
+            )
+            .await
+            .unwrap()
+            .spawned_handle
+            .is_none()
+    );
+    agent.open(request(alpha)).await.unwrap();
+    agent.open(request(None)).await.unwrap();
+    agent.open(request(None)).await.unwrap();
+    assert!(matches!(agent.open(request(None)).await, Err(BrowserError::PolicyDenied(_))));
+
+    extension.abort();
+    service.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn site_approval_cannot_override_an_explicit_admin_policy() {
     let root = tempfile::Builder::new().prefix("ob-").tempdir_in("/tmp").unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let path = root.path().join("bridge.sock");
     let mut policy = OriginPolicy::default();
     policy.allowed_origins.push(REMOTE.parse().unwrap());
-    let daemon = BridgeDaemon::bind(&path, policy, UploadPolicy::default()).unwrap();
+    let daemon = BridgeDaemon::bind(&path, policy, UploadPolicy::default(), 8).unwrap();
     daemon.origin_grants().grant(INTRANET, Duration::from_secs(5)).unwrap();
     let (native, browser) = duplex(8192);
     let (input, output) = split(native);
@@ -378,6 +474,8 @@ enum FixtureEvent {
     Lend,
     Diagnostics,
     Popup,
+    Adopt { id: i64, opener: i64 },
+    ReclaimTab(i64),
     Cross,
     Continue(String),
     Reclaim(String),
@@ -441,8 +539,9 @@ async fn fixture_request(tabs: &mut HashMap<i64, FixtureTab>, method: BridgeMeth
         BridgeMethod::Open => {
             let origin = params["origin"].as_str().unwrap();
             assert!([REMOTE, LOOPBACK, INTRANET].contains(&origin), "{origin}");
-            tabs.insert(41, FixtureTab::new(origin));
-            json!({"tab_id":41,"url":origin,"group_id":3})
+            let id = (41..70).find(|id| !tabs.contains_key(id)).unwrap();
+            tabs.insert(id, FixtureTab::new(origin));
+            json!({"tab_id":id,"url":origin,"group_id":3})
         }
         BridgeMethod::CdpCall => {
             let state = tabs.get_mut(&tab).unwrap();
@@ -498,6 +597,20 @@ fn fixture_event(tabs: &mut HashMap<i64, FixtureTab>, event: FixtureEvent) -> Ve
                 url: LENT.into(),
                 group_id: 3,
             }]
+        }
+        FixtureEvent::Adopt { id, opener } => {
+            let url = tabs[&opener].url.clone();
+            tabs.insert(id, FixtureTab::new(&url));
+            vec![BridgeEvent::TabAdopted {
+                tab_id: id,
+                opener_id: opener,
+                url,
+                group_id: 3,
+            }]
+        }
+        FixtureEvent::ReclaimTab(tab_id) => {
+            tabs.remove(&tab_id);
+            vec![BridgeEvent::TabReclaimed { tab_id }]
         }
         FixtureEvent::Cross => vec![BridgeEvent::TabNavigated {
             tab_id: 9,

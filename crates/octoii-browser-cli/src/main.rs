@@ -2,16 +2,26 @@
 
 mod setup;
 
-use std::{env, error::Error, ffi::OsString, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    env,
+    error::Error,
+    ffi::OsString,
+    fs::OpenOptions,
+    io::{self, Read as _},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use octoii_browser_bridge::{BridgeClient, BridgeDaemon, socket_path};
+use octoii_browser_bridge::{BridgeClient, BridgeDaemon, JsonlAuditSink, socket_path};
 use octoii_browser_cdp::{HostBackend, HostOptions, UploadPolicy, discover_chromium};
 use octoii_browser_core::{
-    BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, ObserveRequest,
-    OpenRequest, OriginMode, OriginPattern, OriginPolicy, ProfileMode, Viewport, eval_digest,
+    BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, NoopAuditSink,
+    ObserveRequest, OpenRequest, OriginMode, OriginPattern, OriginPolicy, ProfileMode, Viewport, eval_digest,
 };
-use octoii_browser_mcp::McpServer;
+use octoii_browser_mcp::{McpOptions, McpServer, ScreenshotPolicy};
 use serde::Serialize;
 use serde_json::json;
 
@@ -40,11 +50,23 @@ enum Command {
         /// Authorize an exact BLAKE3 script digest for this Host session.
         #[arg(long = "approve-eval-digest")]
         approved_eval_digests: Vec<String>,
+        /// Approve the digest of a UTF-8 script file for Host Eval.
+        #[arg(long = "approve-eval-file")]
+        approved_eval_files: Vec<PathBuf>,
+        /// Private directory for downloads made by Host.
+        #[arg(long)]
+        download_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 8, value_parser = tab_limit)]
+        max_tabs_per_session: usize,
+        #[command(flatten)]
+        mcp: McpArgs,
         #[command(flatten)]
         policy: Policy,
     },
     /// Run the Native Messaging host for Chromium.
     NativeHost {
+        #[arg(long, default_value_t = 8, value_parser = tab_limit)]
+        max_tabs_per_session: usize,
         #[command(flatten)]
         policy: Policy,
     },
@@ -55,6 +77,8 @@ enum Command {
     /// Open a tab in the connected user browser.
     Open {
         url: String,
+        #[arg(long)]
+        owner_session: Option<String>,
         #[arg(long)]
         label: Option<String>,
         #[arg(long)]
@@ -89,7 +113,10 @@ enum Command {
     /// Close an agent tab or release a lent tab.
     Close { handle: String },
     /// List leased tabs in the connected user browser.
-    List,
+    List {
+        #[arg(long)]
+        owner_session: Option<String>,
+    },
     /// Print the BLAKE3 digest of an Eval script for approval.
     EvalDigest { script: String },
 }
@@ -99,6 +126,77 @@ enum Backend {
     Auto,
     Host,
     User,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum ScreenshotStorage {
+    FileOnly,
+    PreferFile,
+}
+
+#[derive(Args)]
+struct McpArgs {
+    /// Store screenshots by digest in a private directory.
+    #[arg(long)]
+    artifact_dir: Option<PathBuf>,
+    #[arg(long, value_enum, requires = "artifact_dir")]
+    screenshot_policy: Option<ScreenshotStorage>,
+    /// Maximum size of an MCP JSON-RPC response line in bytes.
+    #[arg(long, default_value_t = 131_072)]
+    max_response_bytes: usize,
+    #[arg(long)]
+    owner_session: Option<String>,
+    /// Durable idempotency receipts for open and act.
+    #[arg(long)]
+    idempotency_store: Option<PathBuf>,
+    /// Private JSONL audit log.
+    #[arg(long)]
+    audit_log: Option<PathBuf>,
+}
+
+impl McpArgs {
+    fn resolve(self) -> CliResult<McpOptions> {
+        let audit_sink: Arc<dyn octoii_browser_core::AuditSink> = match self.audit_log {
+            Some(path) => Arc::new(JsonlAuditSink::open(path)?),
+            None => Arc::new(NoopAuditSink),
+        };
+        let screenshot_policy = self.screenshot_policy.map(|policy| match policy {
+            ScreenshotStorage::FileOnly => ScreenshotPolicy::FileOnly,
+            ScreenshotStorage::PreferFile => ScreenshotPolicy::PreferFile,
+        });
+        Ok(McpOptions {
+            artifact_dir: self.artifact_dir,
+            screenshot_policy,
+            max_response_bytes: self.max_response_bytes,
+            owner_session: self.owner_session,
+            idempotency_store: self.idempotency_store,
+            audit_sink,
+        })
+    }
+}
+
+fn tab_limit(raw: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .ok()
+        .filter(|limit| (1..=32).contains(limit))
+        .ok_or_else(|| "tab quota must be between 1 and 32".into())
+}
+
+fn approved_file_digest(path: &Path) -> CliResult<String> {
+    const MAX_SCRIPT: u64 = 256 * 1024;
+    let open = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path);
+    let file = open.map_err(|error| io::Error::new(error.kind(), "could not open approved Eval file"))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_SCRIPT {
+        return Err(BrowserError::PolicyDenied("approved Eval file must be a regular file of at most 256 KiB".into()).into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SCRIPT + 1).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len())? > MAX_SCRIPT {
+        return Err(BrowserError::PayloadTooLarge.into());
+    }
+    let script = std::str::from_utf8(&bytes).map_err(|_| BrowserError::PolicyDenied("approved Eval file is not UTF-8".into()))?;
+    Ok(eval_digest(script))
 }
 
 #[derive(Args, Default)]
@@ -153,7 +251,7 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
         setup::verify_chrome_origin(origin)?;
         let upload_dirs = env::var_os("OCTOII_BROWSER_UPLOAD_DIRS");
         let directories: Vec<_> = upload_dirs.as_ref().into_iter().flat_map(env::split_paths).collect();
-        return native_host(None, OriginPolicy::default(), UploadPolicy::new(&directories)?).await;
+        return native_host(None, OriginPolicy::default(), UploadPolicy::new(&directories)?, 8).await;
     }
     let Cli { socket, json, command } = Cli::parse_from(arguments);
     match command {
@@ -161,20 +259,33 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
             backend,
             profile,
             approved_eval_digests,
+            approved_eval_files,
+            download_dir,
+            max_tabs_per_session,
+            mcp: rpc,
             policy,
         } => {
             let (policy, uploads) = policy.resolve()?;
+            let mut approved_eval_digests: std::collections::BTreeSet<_> = approved_eval_digests.into_iter().collect();
+            for path in approved_eval_files {
+                approved_eval_digests.insert(approved_file_digest(&path)?);
+            }
             let options = HostOptions {
                 profile: profile.map_or(ProfileMode::Ephemeral, ProfileMode::Named),
-                approved_eval_digests: approved_eval_digests.into_iter().collect(),
+                approved_eval_digests,
+                download_directory: download_dir,
+                max_tabs_per_session,
                 uploads,
                 ..HostOptions::default()
             };
-            mcp(socket, backend, policy, options).await
+            mcp(socket, backend, policy, options, rpc.resolve()?).await
         }
-        Command::NativeHost { policy } => {
+        Command::NativeHost {
+            policy,
+            max_tabs_per_session,
+        } => {
             let (policy, uploads) = policy.resolve()?;
-            native_host(socket, policy, uploads).await
+            native_host(socket, policy, uploads, max_tabs_per_session).await
         }
         Command::Setup(options) => print(setup::register(options)?, json),
         Command::Doctor => doctor(socket, json).await,
@@ -190,10 +301,12 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
     }
 }
 
-async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy, options: HostOptions) -> CliResult<()> {
+async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy, options: HostOptions, rpc: McpOptions) -> CliResult<()> {
     let host_settings = options.profile != ProfileMode::Ephemeral
         || !options.approved_eval_digests.is_empty()
         || options.uploads.is_enabled()
+        || options.download_directory.is_some()
+        || options.max_tabs_per_session != HostOptions::default().max_tabs_per_session
         || policy.mode != OriginMode::AllowlistOnly
         || !policy.allowed_origins.is_empty()
         || !policy.allowed_loopback_ports.is_empty()
@@ -217,21 +330,23 @@ async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy, op
         Backend::Host | Backend::Auto => None,
     };
     if let Some(client) = user {
-        McpServer::new(Arc::new(client))
+        McpServer::new(Arc::new(client), rpc)?
             .serve(tokio::io::stdin(), tokio::io::stdout())
             .await?;
     } else {
         let host = Arc::new(HostBackend::new(policy, options)?);
-        let served = McpServer::new(host.clone()).serve(tokio::io::stdin(), tokio::io::stdout()).await;
+        let served = McpServer::new(host.clone(), rpc)?
+            .serve(tokio::io::stdin(), tokio::io::stdout())
+            .await;
         host.shutdown().await;
         served?;
     }
     Ok(())
 }
 
-async fn native_host(socket: Option<PathBuf>, policy: OriginPolicy, uploads: UploadPolicy) -> CliResult<()> {
+async fn native_host(socket: Option<PathBuf>, policy: OriginPolicy, uploads: UploadPolicy, max_tabs_per_session: usize) -> CliResult<()> {
     let socket = socket_path(socket)?;
-    BridgeDaemon::bind(&socket, policy, uploads)?
+    BridgeDaemon::bind(&socket, policy, uploads, max_tabs_per_session)?
         .serve(tokio::io::stdin(), tokio::io::stdout())
         .await?;
     Ok(())
@@ -258,6 +373,7 @@ async fn direct(backend: BridgeClient, command: Command, json: bool) -> CliResul
     match command {
         Command::Open {
             url,
+            owner_session,
             label,
             idle_ttl_secs,
             viewport,
@@ -268,7 +384,7 @@ async fn direct(backend: BridgeClient, command: Command, json: bool) -> CliResul
                 viewport,
                 label,
                 idle_ttl_secs,
-                owner_session: None,
+                owner_session,
             };
             print(backend.open(request).await?, json)
         }
@@ -305,7 +421,7 @@ async fn direct(backend: BridgeClient, command: Command, json: bool) -> CliResul
             backend.close(&handle).await?;
             print(json!({"closed":true}), json)
         }
-        Command::List => print(backend.list(None).await?, json),
+        Command::List { owner_session } => print(backend.list(owner_session.as_deref()).await?, json),
         _ => unreachable!("standalone commands are handled before direct tab requests"),
     }
 }

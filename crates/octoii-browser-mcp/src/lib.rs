@@ -1,10 +1,15 @@
 //! MCP JSON-RPC stdio service for a runtime-injected browser backend.
 
 mod catalog;
+mod idempotency;
+mod observation;
+mod private_fs;
+mod response;
+mod session;
 
-use std::{fmt, io, sync::Arc};
+use std::{fmt, io, path::PathBuf, sync::Arc};
 
-use octoii_browser_core::BrowserBackend;
+use octoii_browser_core::{AuditSink, BrowserBackend, BrowserError, NoopAuditSink, SessionId};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
@@ -12,12 +17,68 @@ use tokio::{
     task::JoinSet,
 };
 
+use crate::{idempotency::IdempotencyStore, observation::Screenshots, response::Budget};
+
 const PROTOCOL: &str = "2025-11-25";
 const MAX_REQUEST_BYTES: usize = 1_048_576;
+const MAX_RESPONSE_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Controls screenshot delivery when an artifact directory is configured.
+pub enum ScreenshotPolicy {
+    /// Deliver screenshots as files and reject explicit inline requests.
+    FileOnly,
+    /// Deliver screenshots as files by default and accept explicit inline requests.
+    PreferFile,
+}
+
+#[derive(Clone)]
+/// Host configuration for a single MCP server.
+pub struct McpOptions {
+    pub artifact_dir: Option<PathBuf>,
+    pub screenshot_policy: Option<ScreenshotPolicy>,
+    /// Maximum JSON-RPC frame size, including the ID and trailing newline.
+    pub max_response_bytes: usize,
+    pub owner_session: Option<String>,
+    /// Optional private file for durable open and act receipt metadata.
+    pub idempotency_store: Option<PathBuf>,
+    pub audit_sink: Arc<dyn AuditSink>,
+}
+
+impl Default for McpOptions {
+    fn default() -> Self {
+        Self {
+            artifact_dir: None,
+            screenshot_policy: None,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+            owner_session: None,
+            idempotency_store: None,
+            audit_sink: Arc::new(NoopAuditSink),
+        }
+    }
+}
+
+impl fmt::Debug for McpOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("McpOptions")
+            .field("artifact_dir", &self.artifact_dir)
+            .field("screenshot_policy", &self.screenshot_policy)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("owner_session", &self.owner_session)
+            .field("idempotency_store", &self.idempotency_store)
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Clone)]
 pub struct McpServer {
     backend: Arc<dyn BrowserBackend>,
+    screenshots: Arc<Screenshots>,
+    max_response_bytes: usize,
+    owner_session: Option<String>,
+    idempotency: Arc<IdempotencyStore>,
+    audit: Arc<dyn AuditSink>,
 }
 
 impl fmt::Debug for McpServer {
@@ -25,14 +86,33 @@ impl fmt::Debug for McpServer {
         formatter
             .debug_struct("McpServer")
             .field("location", &self.backend.location())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl McpServer {
-    #[must_use]
-    pub fn new(backend: Arc<dyn BrowserBackend>) -> Self {
-        Self { backend }
+    /// Configure a stdio session and validate its private storage before serving.
+    ///
+    /// # Errors
+    /// Rejects invalid options or unavailable screenshot or receipt storage.
+    pub fn new(backend: Arc<dyn BrowserBackend>, options: McpOptions) -> Result<Self, BrowserError> {
+        if let Some(owner) = &options.owner_session {
+            SessionId::validate(owner)?;
+        }
+        let minimum = oversized(Value::Null).to_string().len() + 1;
+        if !(minimum..=MAX_RESPONSE_BYTES).contains(&options.max_response_bytes) {
+            return Err(BrowserError::PolicyDenied(format!(
+                "max_response_bytes must be between {minimum} and {MAX_RESPONSE_BYTES}"
+            )));
+        }
+        Ok(Self {
+            backend,
+            screenshots: Arc::new(Screenshots::new(options.artifact_dir.as_deref(), options.screenshot_policy)?),
+            max_response_bytes: options.max_response_bytes,
+            owner_session: options.owner_session,
+            idempotency: Arc::new(IdempotencyStore::new(options.idempotency_store.as_deref())?),
+            audit: options.audit_sink,
+        })
     }
 
     /// Serve newline-delimited MCP until the client closes its input.
@@ -41,7 +121,7 @@ impl McpServer {
     /// Returns an error for a failed transport read or write.
     pub async fn serve(self, input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpin) -> io::Result<()> {
         let (tx, rx) = mpsc::channel(32);
-        tokio::try_join!(self.read(BufReader::new(input), tx), write(output, rx))?;
+        tokio::try_join!(self.read(BufReader::new(input), tx), write(output, rx, self.max_response_bytes))?;
         Ok(())
     }
 
@@ -101,10 +181,11 @@ impl McpServer {
                     if tasks.len() >= 32 {
                         rpc_error(id, -32001, "Too many outstanding tool calls")
                     } else {
-                        let backend = self.backend.clone();
+                        let server = self.clone();
                         let replies = replies.clone();
                         tasks.spawn(async move {
-                            let reply = match catalog::call(backend.as_ref(), params).await {
+                            let budget = Budget::for_result(server.max_response_bytes, &id);
+                            let reply = match catalog::call(&server, params, budget).await {
                                 Ok(output) => result(id, output),
                                 Err(message) => rpc_error(id, -32602, message),
                             };
@@ -150,9 +231,15 @@ async fn read_line(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Optio
     }
 }
 
-async fn write(mut writer: impl AsyncWrite + Unpin, mut replies: mpsc::Receiver<Value>) -> io::Result<()> {
-    while let Some(reply) = replies.recv().await {
+async fn write(mut writer: impl AsyncWrite + Unpin, mut replies: mpsc::Receiver<Value>, limit: usize) -> io::Result<()> {
+    while let Some(mut reply) = replies.recv().await {
         let mut bytes = serde_json::to_vec(&reply)?;
+        if bytes.len() >= limit {
+            bytes = serde_json::to_vec(&oversized(reply["id"].take()))?;
+            if bytes.len() >= limit {
+                bytes = serde_json::to_vec(&oversized(Value::Null))?;
+            }
+        }
         bytes.push(b'\n');
         writer.write_all(&bytes).await?;
         writer.flush().await?;
@@ -175,4 +262,8 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     let mut reply = json!({"jsonrpc":"2.0","error":{"code":code,"message":message}});
     reply["id"] = id;
     reply
+}
+
+fn oversized(id: Value) -> Value {
+    rpc_error(id, -32003, "Response too large")
 }

@@ -374,6 +374,7 @@ impl<T: CdpTransport> CdpPage<T> {
         );
         let data = self.evaluate(document.context, &expression).await?;
         let source = string_field(&data, "content")?;
+        let (source, source_truncated) = Sanitizer::sanitize_text(source, request.max_content_bytes);
         let mut parts = source.split("@@OCTOII_URL_");
         let mut body = parts.next().unwrap_or_default().to_owned();
         for part in parts {
@@ -398,8 +399,9 @@ impl<T: CdpTransport> CdpPage<T> {
                 body.push_str(part);
             }
         }
-        let (body, truncated) = Sanitizer::sanitize_text(&body, request.max_content_bytes);
-        Ok((body, truncated || data["truncated"] == true))
+        let truncated = body.len() > request.max_content_bytes;
+        body.truncate(body.floor_char_boundary(request.max_content_bytes.min(body.len())));
+        Ok((body, source_truncated || truncated || data["truncated"] == true))
     }
 
     async fn screenshot(&self, document: &Document, request: ScreenshotRequest, marks: &Value) -> Result<ScreenshotArtifact, BrowserError> {

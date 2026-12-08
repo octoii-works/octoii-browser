@@ -28,6 +28,9 @@ use crate::{
     string_field,
 };
 
+pub(crate) mod quota;
+use quota::{TabQuota, TabSlot};
+
 type Pool = AsyncMutex<Option<Arc<HostProcess>>>;
 type Pages = Mutex<HashMap<String, Arc<HostTab>>>;
 type Children = Mutex<HashMap<String, VecDeque<oneshot::Receiver<BrowserHandle>>>>;
@@ -39,6 +42,8 @@ pub struct HostOptions {
     pub idle_timeout: Duration,
     pub approved_eval_digests: BTreeSet<String>,
     pub uploads: UploadPolicy,
+    pub max_tabs_per_session: usize,
+    pub download_directory: Option<PathBuf>,
 }
 
 impl Default for HostOptions {
@@ -49,6 +54,8 @@ impl Default for HostOptions {
             idle_timeout: Duration::from_secs(60),
             approved_eval_digests: BTreeSet::new(),
             uploads: UploadPolicy::default(),
+            max_tabs_per_session: TabQuota::DEFAULT_LIMIT,
+            download_directory: None,
         }
     }
 }
@@ -59,6 +66,7 @@ pub struct HostBackend {
     options: HostOptions,
     policy: Arc<OriginPolicy>,
     pool: Arc<Pool>,
+    quota: Arc<TabQuota>,
 }
 
 #[derive(Debug)]
@@ -67,6 +75,7 @@ struct HostProcess {
     policy: Arc<OriginPolicy>,
     options: HostOptions,
     tabs: Pages,
+    quota: Arc<TabQuota>,
     opens: AsyncMutex<HashMap<String, PendingOpen>>,
     children: Children,
     last_activity: Mutex<Instant>,
@@ -83,11 +92,12 @@ pub(crate) struct HostTab {
     pub(crate) page: CdpPage<PipeTransport>,
     published: AtomicBool,
     popup: Option<watch::Sender<PopupNavigation>>,
+    slot: Mutex<Option<TabSlot>>,
 }
 
 #[derive(Debug)]
 struct PendingOpen {
-    owner_session: Option<String>,
+    slot: Option<TabSlot>,
     context: Option<String>,
     viewport: Viewport,
     ready: oneshot::Sender<Result<Arc<HostTab>, BrowserError>>,
@@ -133,11 +143,12 @@ impl HostBackend {
 
     /// # Errors
     /// Returns an error for invalid options or a relative browser path.
-    pub fn with_binary(binary: &Path, policy: OriginPolicy, options: HostOptions) -> Result<Self, BrowserError> {
+    pub fn with_binary(binary: &Path, policy: OriginPolicy, mut options: HostOptions) -> Result<Self, BrowserError> {
         options.profile.validate()?;
         if !binary.is_absolute() || !options.data_directory.is_absolute() || options.idle_timeout.is_zero() {
             return Err(BrowserError::PolicyDenied("invalid Host paths or idle timeout".into()));
         }
+        let quota = Arc::new(TabQuota::new(options.max_tabs_per_session)?);
         if options
             .approved_eval_digests
             .iter()
@@ -147,11 +158,17 @@ impl HostBackend {
                 "approved Eval digest must be 64 lowercase hexadecimal characters".into(),
             ));
         }
+        options.download_directory = options
+            .download_directory
+            .as_deref()
+            .map(Downloads::explicit_directory)
+            .transpose()?;
         Ok(Self {
             binary: binary.into(),
             options,
             policy: Arc::new(policy),
             pool: Arc::new(Pool::default()),
+            quota,
         })
     }
 
@@ -161,7 +178,7 @@ impl HostBackend {
             process.touch();
             return Ok(process.clone());
         }
-        let process = HostProcess::start(&self.binary, self.policy.clone(), self.options.clone()).await?;
+        let process = HostProcess::start(&self.binary, self.policy.clone(), self.options.clone(), self.quota.clone()).await?;
         *pool = Some(process.clone());
         tokio::spawn(reap_idle(
             Arc::downgrade(&self.pool),
@@ -192,13 +209,42 @@ impl HostBackend {
             process.stop().await;
         }
     }
+
+    /// Close the tabs belonging to a session, including its popups.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid owner or if Chromium fails to close a tab.
+    pub async fn close_session_tabs(&self, owner_session: &str) -> Result<usize, BrowserError> {
+        SessionId::validate(owner_session)?;
+        let _cascade = self.quota.cascade(owner_session).await;
+        let Some(process) = self.pool.lock().await.clone() else {
+            return Ok(0);
+        };
+        let mut closed = 0;
+        let mut failure = None;
+        for tab in process.session_tabs(owner_session) {
+            match process.close_tab(&tab).await {
+                Ok(true) => closed += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        failure.map_or(Ok(closed), Err)
+    }
 }
 
 impl HostProcess {
-    async fn start(binary: &Path, policy: Arc<OriginPolicy>, options: HostOptions) -> Result<Arc<Self>, BrowserError> {
+    async fn start(
+        binary: &Path,
+        policy: Arc<OriginPolicy>,
+        options: HostOptions,
+        quota: Arc<TabQuota>,
+    ) -> Result<Arc<Self>, BrowserError> {
         let egress = EgressProxy::start(policy.clone()).await?;
         let credentials = egress.credentials();
-        let downloads = Downloads::new(&options.data_directory)?;
+        let downloads = Downloads::new(&options.data_directory, options.download_directory.as_deref())?;
         let (process, reader, writer) = ChromiumProcess::launch(binary, &options.profile, &options.data_directory, egress.addr())?;
         let (pipe, messages) = Pipe::new(reader, writer);
         let pipe = Arc::new(pipe);
@@ -208,6 +254,7 @@ impl HostProcess {
             policy,
             options,
             tabs: Pages::default(),
+            quota,
             opens: AsyncMutex::default(),
             children: Mutex::default(),
             last_activity: Mutex::new(Instant::now()),
@@ -259,6 +306,16 @@ impl HostProcess {
             .cloned()
     }
 
+    fn session_tabs(&self, owner_session: &str) -> Vec<Arc<HostTab>> {
+        self.tabs
+            .lock()
+            .expect("Host tabs")
+            .values()
+            .filter(|tab| tab.page.handle().owner_session.as_deref() == Some(owner_session))
+            .cloned()
+            .collect()
+    }
+
     async fn download_behavior(&self, context: Option<&str>) -> Result<(), BrowserError> {
         let mut options = json!({"behavior":"allowAndName","downloadPath":self.downloads.path(),"eventsEnabled":true});
         if let Some(context) = context {
@@ -268,7 +325,7 @@ impl HostProcess {
         Ok(())
     }
 
-    async fn create(&self, url: &str, viewport: Viewport, owner_session: Option<String>) -> Result<BrowserHandle, BrowserError> {
+    async fn create(&self, url: &str, viewport: Viewport, slot: TabSlot) -> Result<Arc<HostTab>, BrowserError> {
         let context = if self.options.profile == ProfileMode::Ephemeral {
             let context = self
                 .pipe
@@ -278,7 +335,7 @@ impl HostProcess {
         } else {
             None
         };
-        let created = self.create_in_context(url, viewport, context.as_deref(), owner_session).await;
+        let created = self.create_in_context(url, viewport, context.as_deref(), slot).await;
         if created.is_err()
             && let Some(context) = context.as_deref()
         {
@@ -292,23 +349,17 @@ impl HostProcess {
         url: &str,
         viewport: Viewport,
         context: Option<&str>,
-        owner_session: Option<String>,
-    ) -> Result<BrowserHandle, BrowserError> {
-        let tab = self.create_blank(viewport, context, owner_session).await?;
+        slot: TabSlot,
+    ) -> Result<Arc<HostTab>, BrowserError> {
+        let tab = self.create_blank(viewport, context, Some(slot)).await?;
         if let Err(error) = tab.page.navigate(url).await {
             let _ = self.close_target(&tab.page.handle().id).await;
             return Err(error);
         }
-        tab.published.store(true, Ordering::Release);
-        Ok(tab.page.handle().clone())
+        Ok(tab)
     }
 
-    async fn create_blank(
-        &self,
-        viewport: Viewport,
-        context: Option<&str>,
-        owner_session: Option<String>,
-    ) -> Result<Arc<HostTab>, BrowserError> {
+    async fn create_blank(&self, viewport: Viewport, context: Option<&str>, slot: Option<TabSlot>) -> Result<Arc<HostTab>, BrowserError> {
         let mut params = json!({"url":"about:blank","background":true});
         if let Some(context) = context {
             self.download_behavior(Some(context)).await?;
@@ -324,7 +375,7 @@ impl HostProcess {
                 target.clone(),
                 PendingOpen {
                     context: context.map(str::to_owned),
-                    owner_session,
+                    slot,
                     viewport,
                     ready,
                 },
@@ -347,14 +398,16 @@ impl HostProcess {
         &self,
         target: &AttachedTarget,
         context: Option<String>,
-        owner_session: Option<String>,
+        slot: Option<TabSlot>,
         viewport: Viewport,
     ) -> Result<Arc<HostTab>, BrowserError> {
+        let owner_session = slot.as_ref().and_then(TabSlot::owner_session).map(str::to_owned);
         let tab = Arc::new(HostTab {
             session: target.session.clone(),
             context,
             published: AtomicBool::new(false),
             popup: target.opener.as_ref().map(|_| watch::channel(PopupNavigation::Waiting).0),
+            slot: Mutex::new(slot),
             page: CdpPage::new(
                 BrowserHandle {
                     id: target.id.clone(),
@@ -372,14 +425,7 @@ impl HostProcess {
             ),
         });
         self.tabs.lock().expect("Host tabs").insert(target.id.clone(), tab.clone());
-        tab.page
-            .call(
-                "Fetch.enable",
-                json!({
-                    "patterns":[{"urlPattern":"*","requestStage":"Request"}],"handleAuthRequests":true,
-                }),
-            )
-            .await?;
+        tab.page.call("Fetch.enable", fetch_options()).await?;
         tab.page.initialize(Some(viewport)).await?;
         if target.waiting_for_debugger {
             tab.page.call("Runtime.runIfWaitingForDebugger", json!({})).await?;
@@ -390,9 +436,7 @@ impl HostProcess {
     async fn complete_open(&self, target: AttachedTarget) {
         let open = self.opens.lock().await.remove(&target.id);
         if let Some(open) = open {
-            let result = self
-                .initialize_attached(&target, open.context, open.owner_session, open.viewport)
-                .await;
+            let result = self.initialize_attached(&target, open.context, open.slot, open.viewport).await;
             if open.ready.send(result).is_ok() {
                 return;
             }
@@ -402,11 +446,26 @@ impl HostProcess {
     }
 
     async fn close_target(&self, id: &str) -> Result<(), BrowserError> {
-        self.pipe.call(None, "Target.closeTarget", json!({"targetId":id})).await?;
+        let result = self.pipe.call(None, "Target.closeTarget", json!({"targetId":id})).await?;
+        if result["success"] != true {
+            return Err(BrowserError::Protocol("Chromium could not close the tab".into()));
+        }
         if let Some(context) = self.remove(id) {
             self.dispose(&context).await;
         }
         Ok(())
+    }
+
+    async fn close_tab(&self, tab: &HostTab) -> Result<bool, BrowserError> {
+        let _operation = tab.page.operation.lock().await;
+        if tab.page.closed() {
+            return Ok(false);
+        }
+        match self.close_target(&tab.page.handle().id).await {
+            Ok(()) => Ok(true),
+            Err(_) if tab.page.closed() => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn remove(&self, id: &str) -> Option<String> {
@@ -430,7 +489,7 @@ impl HostProcess {
             .await;
     }
 
-    async fn adopt(&self, target: &AttachedTarget, parent: &HostTab) -> Result<BrowserHandle, BrowserError> {
+    async fn adopt(&self, target: &AttachedTarget, parent: &HostTab, slot: TabSlot) -> Result<BrowserHandle, BrowserError> {
         if !target.waiting_for_debugger {
             return Err(BrowserError::Protocol("Chromium did not pause the popup at startup".into()));
         }
@@ -438,12 +497,7 @@ impl HostProcess {
             self.policy.check_url(&target.url)?;
         }
         let tab = self
-            .initialize_attached(
-                target,
-                parent.context.clone(),
-                parent.page.handle().owner_session.clone(),
-                Viewport::default(),
-            )
+            .initialize_attached(target, parent.context.clone(), Some(slot), Viewport::default())
             .await?;
         tab.wait_for_popup_navigation().await?;
         if tab.page.closed() || parent.page.closed() {
@@ -451,6 +505,17 @@ impl HostProcess {
         }
         tab.published.store(true, Ordering::Release);
         Ok(tab.page.handle().clone())
+    }
+
+    async fn reject_popup(&self, target: &AttachedTarget) {
+        if target.waiting_for_debugger && self.pipe.call(Some(&target.session), "Fetch.enable", fetch_options()).await.is_ok() {
+            // Resume with a deny-all Fetch gate so a paused popup cannot stall its opener.
+            let _ = self
+                .pipe
+                .call(Some(&target.session), "Runtime.runIfWaitingForDebugger", json!({}))
+                .await;
+        }
+        let _ = self.close_target(&target.id).await;
     }
 
     async fn next_child(&self, opener: &str) -> Option<BrowserHandle> {
@@ -485,6 +550,7 @@ impl HostTab {
 
     fn mark_closed(&self) {
         self.page.mark_closed();
+        self.slot.lock().expect("Host tab quota").take();
         if let Some(popup) = &self.popup {
             popup.send_replace(PopupNavigation::Rejected);
         }
@@ -596,11 +662,29 @@ impl BrowserBackend for HostBackend {
             let viewport = request.viewport.unwrap_or_default();
             viewport.validate()?;
             let url = self.policy.check_url(&request.url)?;
-            let process = self.connection().await?;
             if let Some(owner) = &request.owner_session {
                 SessionId::validate(owner)?;
             }
-            process.create(url.as_str(), viewport, request.owner_session).await
+            let (slot, opening) = self.quota.reserve(request.owner_session.as_deref())?;
+            let process = self.connection().await?;
+            let (reply, opened) = oneshot::channel();
+            let (accept, accepted) = oneshot::channel();
+            tokio::spawn(async move {
+                // Once sent to Chromium, creation must run through cleanup even if the caller leaves.
+                let _opening = opening;
+                let result = process.create(url.as_str(), viewport, slot).await;
+                let id = result.as_ref().ok().map(|tab| tab.page.handle().id.clone());
+                let _ = reply.send(result);
+                if let Some(id) = id
+                    && accepted.await.is_err()
+                {
+                    let _ = process.close_target(&id).await;
+                }
+            });
+            let tab = opened.await.map_err(|_| BrowserError::HandleNotFound)??;
+            tab.published.store(true, Ordering::Release);
+            let _ = accept.send(());
+            Ok(tab.page.handle().clone())
         })
     }
 
@@ -644,8 +728,8 @@ impl BrowserBackend for HostBackend {
         let handle = handle.clone();
         Box::pin(async move {
             let (process, tab) = self.tab(&handle).await?;
-            let _operation = tab.page.operation.lock().await;
-            process.close_target(&handle.id).await
+            process.close_tab(&tab).await?;
+            Ok(())
         })
     }
 
@@ -754,6 +838,10 @@ async fn gate_fetch(
     let _ = pipe.call(Some(session), command, response).await;
 }
 
+fn fetch_options() -> Value {
+    json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}],"handleAuthRequests":true})
+}
+
 fn browser_event(tasks: &mut JoinSet<()>, host: Arc<HostProcess>, method: &str, params: &Value) {
     match method {
         "Target.detachedFromTarget" => {
@@ -785,6 +873,12 @@ fn browser_event(tasks: &mut JoinSet<()>, host: Arc<HostProcess>, method: &str, 
 
 fn attached_target(tasks: &mut JoinSet<()>, host: Arc<HostProcess>, target: AttachedTarget) {
     if let Some(parent) = target.opener.as_deref().and_then(|opener| host.tab(opener)) {
+        let Ok((slot, opening)) = host.quota.reserve(parent.page.handle().owner_session.as_deref()) else {
+            tasks.spawn(async move {
+                host.reject_popup(&target).await;
+            });
+            return;
+        };
         let (ready, child) = oneshot::channel();
         host.children
             .lock()
@@ -793,7 +887,8 @@ fn attached_target(tasks: &mut JoinSet<()>, host: Arc<HostProcess>, target: Atta
             .or_default()
             .push_back(child);
         tasks.spawn(async move {
-            match host.adopt(&target, &parent).await {
+            let _opening = opening;
+            match host.adopt(&target, &parent, slot).await {
                 Ok(handle) => {
                     let _ = ready.send(handle);
                 }
@@ -837,6 +932,7 @@ mod tests {
             policy,
             HostOptions {
                 data_directory: root.path().into(),
+                max_tabs_per_session: 1,
                 ..HostOptions::default()
             },
         )
