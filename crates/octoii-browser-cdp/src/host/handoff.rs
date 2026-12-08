@@ -30,7 +30,7 @@ const STATE_HISTORY_CAPACITY: usize = 256;
 pub(super) struct Handoffs {
     events: broadcast::Sender<(BrowserHandle, HandoffState)>,
     history: Mutex<VecDeque<(BrowserHandle, HandoffState)>>,
-    approvals: ApprovalLedger,
+    pub(super) approvals: ApprovalLedger,
     audit: Mutex<Audit>,
 }
 
@@ -98,8 +98,7 @@ impl Handoffs {
         approval_source: Option<String>,
     ) {
         let (handoff_id, origin) = handoff.map_or((None, None), |(id, origin)| (Some(id), Some(origin)));
-        let sink = self.audit.lock().expect("Host audit sink").0.clone();
-        sink.record(AuditEvent {
+        self.record_event(AuditEvent {
             timestamp_ms: now_ms(),
             location: BrowserLocation::Host,
             owner_session: handle.owner_session.clone(),
@@ -112,6 +111,11 @@ impl Handoffs {
             approval_source,
             artifact_blake3: None,
         });
+    }
+
+    pub(super) fn record_event(&self, event: AuditEvent) {
+        let sink = self.audit.lock().expect("Host audit sink").0.clone();
+        sink.record(event);
     }
 
     fn finish(&self, handle: &BrowserHandle, waiting: Waiting, resolution: HandoffResolution) -> HandoffState {

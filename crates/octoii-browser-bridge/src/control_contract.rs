@@ -1,6 +1,6 @@
 use octoii_browser_core::{
-    BoxFuture, BrowserError, BrowserHandle, HandoffResolution, HandoffState, HumanInputEvent, ScreencastConfig, ScreenshotArtifact,
-    SecretFillRequest,
+    BoxFuture, BrowserError, BrowserHandle, HandoffResolution, HandoffState, HumanInputEvent, PasskeyApproval, ScreencastConfig,
+    ScreenshotArtifact, SecretFillRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +31,21 @@ pub enum ControlRequest {
         handle: BrowserHandle,
         handoff_id: String,
         resolution: HandoffResolution,
+    },
+    PasskeyList,
+    PasskeyRevoke {
+        credential_id: String,
+    },
+    PasskeyRegister {
+        handle: BrowserHandle,
+        approval: PasskeyApproval,
+        label: String,
+        trigger_ref_id: String,
+    },
+    PasskeyAssert {
+        handle: BrowserHandle,
+        approval: Option<PasskeyApproval>,
+        trigger_ref_id: String,
     },
 }
 

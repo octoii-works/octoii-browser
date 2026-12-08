@@ -222,6 +222,12 @@ impl ControlHandler for RemoteControl {
                         .await?;
                     return Ok(ControlOutput::Reply(session.wait(WaitParams { handle, handoff_id }).await?));
                 }
+                ControlRequest::PasskeyList
+                | ControlRequest::PasskeyRevoke { .. }
+                | ControlRequest::PasskeyRegister { .. }
+                | ControlRequest::PasskeyAssert { .. } => {
+                    return Err(BrowserError::PolicyDenied("agent passkeys require an isolated Host tab".into()));
+                }
                 ControlRequest::CloseSessionTabs { owner_session } => json!({"closed":session.close_session_tabs(&owner_session).await?}),
             };
             Ok(ControlOutput::Reply(value))

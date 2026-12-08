@@ -22,9 +22,9 @@ Downloads are bounded and stored in private application storage. Host pauses new
 
 ## UserBrowser
 
-Chrome launches the registered native binary with the extension origin as its first argument. Native Messaging and the local Unix socket share four-byte little-endian frames. Rust-to-extension requests are capped at 1 MiB, extension-to-Rust and UDS frames at 8 MiB. Both socket ends verify the peer UID, and the socket is published with mode `0600`.
+Chrome launches the registered native binary with the extension origin as its first argument. Native Messaging and the local Unix socket share four-byte little-endian frames. Rust-to-extension requests are capped at 1 MiB, extension-to-Rust frames at 8 MiB, and Unix socket frames at 4 MiB. Both socket ends verify the peer UID, and the socket is published with mode `0600`.
 
-Only the native side accepts internal CDP commands and events. On UDS, the daemon accepts only the closed browser operations. A leased tab uses `CdpPage<NativeTabTransport>` in the long-running daemon, so element epochs and diagnostic cursors survive individual CLI processes. The extension and Rust enforce the same CDP method/event sets. The extension projects network events to header-free metadata before sending them. Browser-level targets, cookie APIs, and raw response-body APIs are outside the tab transport.
+Internal CDP commands and events stay on the native side. The Unix socket accepts the closed browser operations and a separately typed trusted control protocol. A leased tab uses `CdpPage<NativeTabTransport>` in the long-running daemon, so element epochs and diagnostic cursors survive individual CLI processes. The extension and Rust enforce the same CDP method/event sets. The extension projects network events to header-free metadata before sending them. Browser-level targets, cookie APIs, and raw response-body APIs are outside the tab transport.
 
 The extension attaches a debugger to individual tabs already approved for the browser session. A lend grants the current exact HTTP(S) origin, including internal destinations that pass the lending policy. Opens require a local site grant or an expiring in-process approval from a trusted host. With the default native-host policy, exact granted loopback and internal origins pass the lending address checks. An explicit administrator policy still constrains those grants. Agent-owned tabs are grouped and expire when idle. Eligible popups are adopted only from an approved opener. An active cross-origin navigation releases the lease.
 
@@ -32,6 +32,16 @@ Handoff locks the lease and detaches the Chrome debugger. Browser navigation is 
 
 ## MCP and CLI
 
-MCP exposes `browser.open`, `browser.observe`, `browser.act`, `browser.handoff`, `browser.close`, and `browser.list` over newline-delimited JSON-RPC. Input schemas come from the Rust contracts. Screenshots are separate PNG content blocks with verified dimensions and digest. The CLI registers Native Messaging hosts, reports readiness, and offers direct commands on active browser leases.
+MCP exposes `browser.open`, `browser.observe`, `browser.act`, `browser.handoff`, `browser.close`, and `browser.list` over newline-delimited JSON-RPC. Input and output schemas come from the Rust contracts. Structured results have a short text summary. Observations expose one content representation and a cursor for diagnostics. The response budget trims diagnostics before content. Screenshots arrive as JPEG or PNG content blocks or private artifact files. Screenshot bytes and metadata are validated in core. The CLI registers Native Messaging hosts, reports readiness, and offers direct commands on active browser leases.
 
-See the [README](../README.md) for commands and [RFC-0001](rfcs/0001-octoii-browser-architecture.md) for the protocol and milestones.
+## Trusted control
+
+The optional Host socket and the Native Messaging daemon share an authenticated Unix control protocol. Privileged endpoints use a 4 MiB frame limit and bind to host-selected paths. Membership in the trusted same-UID control environment is required. MCP exposes only the six browser tools. Ownership limits apply to agent tabs, including child tabs, and trusted peers can close a session’s tabs as a group.
+
+A handoff suspends agent actions and metadata reads are limited to its state. The UserBrowser extension detaches by default. A remote action temporarily attaches on the granted origin using a distinct allowlist. The screencast stream retains at most four pending frames per receiver. Release stops streaming and, in UserBrowser, detaches the remote debugger. Secret input is zeroizing and outside agent RPC. Browser output is filtered against bounded secret fingerprints, and Agent screenshots are withheld on a document that received trusted secret input.
+
+Host uses Chrome’s virtual authenticator only for credentials deliberately registered for the agent. The key material is stored in macOS Keychain through the vault abstraction. The first assertion triggers immediate removal and the vault stores the advanced counter. Approval replay is rejected within the daemon. Chrome does not guarantee an atomic cap of one signature before removal. Vault metadata, audit events, and control replies do not include private keys.
+
+Durable idempotency receipts for MCP mutations are written before replies. JSONL audits use owner-only files, bounded rotation, and metadata fields to correlate effects and handoffs.
+
+See the [README](../README.md) for commands and [RFC-0002](rfcs/0002-agent-os-interop.md) for the interop and handoff contracts.

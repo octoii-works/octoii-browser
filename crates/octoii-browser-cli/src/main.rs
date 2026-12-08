@@ -109,6 +109,11 @@ enum Command {
         #[command(subcommand)]
         command: HandoffCommand,
     },
+    /// Manage agent-specific credentials through the trusted Host socket.
+    Passkey {
+        #[command(subcommand)]
+        command: PasskeyCommand,
+    },
     /// Close an agent tab or release a lent tab.
     Close { handle: String },
     /// List leased tabs in the connected user browser.
@@ -137,6 +142,12 @@ enum HandoffCommand {
     },
     /// Read a JSON `SecretFillRequest` from stdin on a trusted control connection.
     SecretFill,
+}
+
+#[derive(Subcommand)]
+enum PasskeyCommand {
+    List,
+    Revoke { credential_id: String },
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -333,6 +344,22 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
         Command::Handoff {
             command: HandoffCommand::SecretFill,
         } => trusted::fill_from_stdin(socket_path(control_socket.or(socket))?).await,
+        Command::Passkey { command } => {
+            let path =
+                control_socket.ok_or_else(|| BrowserError::BackendUnavailable("passkey management requires --control-socket".into()))?;
+            let body = match command {
+                PasskeyCommand::List => json!({"method":"passkey_list"}),
+                PasskeyCommand::Revoke { credential_id } => json!({"method":"passkey_revoke","params":{"credential_id":credential_id}}),
+            };
+            let result = octoii_browser_bridge::ControlClient::new(path)
+                .request(&serde_json::to_vec(&body)?)
+                .await?;
+            if result["ok"] == true {
+                print(&result["result"], json)
+            } else {
+                Err(BrowserError::Protocol("passkey management request rejected".into()).into())
+            }
+        }
         command => direct(BridgeClient::new(socket_path(socket)?), command, json).await,
     }
 }
@@ -385,7 +412,7 @@ async fn mcp(
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let control = if let Some(path) = control_socket {
             Some(tokio::spawn(
-                ControlServer::bind(&path)?.serve(Arc::new(trusted::HostControl(host.clone())), stopped),
+                ControlServer::bind(&path)?.serve(Arc::new(trusted::HostControl::new(host.clone())), stopped),
             ))
         } else {
             None

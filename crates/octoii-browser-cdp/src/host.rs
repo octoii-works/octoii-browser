@@ -31,6 +31,8 @@ use crate::{
 mod handoff;
 pub(crate) mod quota;
 mod screencast;
+#[path = "webauthn.rs"]
+pub mod webauthn;
 use handoff::{Handoffs, Waiting, blank_view};
 use quota::{TabQuota, TabSlot};
 
@@ -71,6 +73,7 @@ pub struct HostBackend {
     pool: Arc<Pool>,
     quota: Arc<TabQuota>,
     handoffs: Arc<Handoffs>,
+    passkey_operation: AsyncMutex<()>,
 }
 
 #[derive(Debug)]
@@ -100,6 +103,7 @@ pub(crate) struct HostTab {
     slot: Mutex<Option<TabSlot>>,
     handoffs: Arc<Handoffs>,
     waiting: Mutex<Option<Waiting>>,
+    passkey_events: tokio::sync::broadcast::Sender<webauthn::CredentialEvent>,
 }
 
 #[derive(Debug)]
@@ -177,6 +181,7 @@ impl HostBackend {
             pool: Arc::new(Pool::default()),
             quota,
             handoffs: Arc::new(Handoffs::default()),
+            passkey_operation: AsyncMutex::new(()),
         })
     }
 
@@ -433,6 +438,7 @@ impl HostProcess {
             slot: Mutex::new(slot),
             handoffs: self.handoffs.clone(),
             waiting: Mutex::default(),
+            passkey_events: tokio::sync::broadcast::channel(16).0,
             page: CdpPage::new(
                 BrowserHandle {
                     id: target.id.clone(),
@@ -840,6 +846,9 @@ async fn dispatch_events(mut events: mpsc::Receiver<Value>, pipe: Arc<Pipe>, hos
                         tab.cast_event(method, params);
                         if method == "Page.screencastFrame" {
                             continue;
+                        }
+                        if let Some(event)=webauthn::CredentialEvent::from_event(method,params) {
+                            let _=tab.passkey_events.send(event);
                         }
                         tab.page.event(method,params);
                         if tab.page.closed() {

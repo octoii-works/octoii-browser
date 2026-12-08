@@ -269,7 +269,7 @@ pub struct AuditEvent {
     pub action_kind: AuditActionKind,
     pub outcome: AuditOutcome,           // Ok | Denied(code) | Error(code)
     pub approval_source: Option<String>, // e.g. "host_eval_digest", "human_local", "remote_approval:<id>"
-    pub artifact_blake3: Option<String>, // 截图/下载/Eval脚本摘要
+    pub artifact_blake3: Option<String>, // 截图、下载、Eval 脚本或 Passkey 凭据 ID 摘要
 }
 
 pub trait AuditSink: Send + Sync {
@@ -355,13 +355,13 @@ pub trait AuditSink: Send + Sync {
     - `PasskeyVault` trait（位于 `octoii-browser-cdp` 或 `core` 异步 trait）：`store_key`, `load_key`（返回 `Zeroizing<Vec<u8>>` PKCS#8 ES256 私钥）, `increment_sign_count`, `list_meta`, `revoke`。
   - 默认本机实现（`octoii-browser-cdp::webauthn`）：
     - macOS：调用系统 Keychain（服务名 `io.octoii.browser.agent-passkey`，仅当前登录用户可访问）；
-    - Linux：支持 Secret Service（或明确开启的加密本地密钥文件后端，默认 fail-closed）；
+    - Linux：本期默认 fail-closed，进程内集成可通过 `PasskeyVault` 注入平台密钥存储；
     - 测试环境：内存 `MemoryPasskeyVault`，保证 CI 100% 可复现、不污染宿主机 Keychain。
 - **单次审批闭环（RAII 卸载守卫）**：
-  1. **注册（`register_agent_passkey`）**：在活跃 `Host` 页面（已通过人类审批）调用 `WebAuthn.enable` → `WebAuthn.addVirtualAuthenticator({ protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true })` → 执行站点注册流程 → `WebAuthn.getCredentials` 导出新生成的 PKCS#8 私钥与元数据存入 `PasskeyVault` → `Drop` 守卫立即执行 `WebAuthn.removeVirtualAuthenticator` + `WebAuthn.disable` + 擦除内存私钥。
+  1. **注册（`register_agent_passkey`）**：在活跃 `Host` 页面（已通过人类审批）调用 `WebAuthn.enable` → `WebAuthn.addVirtualAuthenticator({ protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true })` → 执行站点注册流程 → `WebAuthn.getCredential` 读取新生成的 PKCS#8 私钥与元数据 → 卸载虚拟认证器并禁用 WebAuthn → 存入 `PasskeyVault` 并擦除内存私钥。取消时由 `Drop` 守卫清理。
   2. **单次登录断言（`assert_agent_passkey`）**：
      - 校验 `PasskeyApproval` 未过期且未被重放（否则返回 `BrowserError::ApprovalExpiredOrReplayed`）、与当前页面 `rp_id` 精确匹配（严格拒绝子域/跨源错配，返回 `BrowserError::OriginOrRpMismatch`），立即将 `approval_id` 标记为已消费；无审批直接返回 `BrowserError::HandoffRequired(HandoffReason::Passkey)`；
-     - 临时创建虚拟认证器 → 仅注入该单条凭据（`WebAuthn.addCredential`）→ 完成单次 WebAuthn 断言 → 读取并回写递增后的 `signCount` → `Drop` 守卫**无条件**移除虚拟认证器、关闭 `WebAuthn` 域并擦除内存私钥；
+     - 临时创建虚拟认证器 → 仅注入该单条凭据（`WebAuthn.addCredential`）→ 收到首次 `credentialAsserted` 事件后立即移除虚拟认证器并关闭 `WebAuthn`，再回写递增后的 `signCount`。以 `Drop` 守卫补齐失败和取消清理。审批在当前守护进程内严格单次消费。Chromium 在认证器移除前不提供原子签名次数上限。
      - 向 `AuditSink` 写入 `AuditActionKind::PasskeyAssert`（含 `rp_id`、`approval_id`、凭据摘要，绝不含私钥）。
 
 ---

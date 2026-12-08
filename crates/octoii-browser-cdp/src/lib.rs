@@ -17,7 +17,7 @@ use serde_json::Value;
 
 pub use approvals::ApprovalLedger;
 pub use host::quota::{TabQuota, TabSlot};
-pub use host::{HostBackend, HostOptions};
+pub use host::{HostBackend, HostOptions, webauthn};
 pub use page::{CdpPage, CdpTransport, PageScope};
 pub use privileged::{CONFIRM_FOCUSED, SELECT_FOCUSED, screencast_arguments};
 pub use process::discover_chromium;

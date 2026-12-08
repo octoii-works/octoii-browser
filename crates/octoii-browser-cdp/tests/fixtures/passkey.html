@@ -1,0 +1,76 @@
+<!doctype html>
+<title>Agent passkey fixture</title>
+<button id="register">Register fixture passkey</button>
+<button id="signin">Use fixture passkey</button>
+<p id="status">Ready</p>
+<script>
+  let registered, verificationKey;
+  const status = document.querySelector('#status');
+  const nonce = () => crypto.getRandomValues(new Uint8Array(32));
+  const digest = async data => new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+  const same = (a, b) => a.length === b.length && a.every((byte, index) => b[index] === byte);
+  function p1363(signature) {
+    const der = new Uint8Array(signature);
+    if (der[0] !== 0x30 || der[1] !== der.length - 2) throw Error('Invalid signature encoding');
+    const output = new Uint8Array(64);
+    let offset = 2;
+    for (const start of [0, 32]) {
+      if (der[offset++] !== 0x02) throw Error('Invalid signature integer');
+      const count = der[offset++];
+      const integer = der.slice(offset, offset + count);
+      offset += count;
+      const raw = integer.length === 33 && integer[0] === 0 ? integer.slice(1) : integer;
+      if (raw.length > 32) throw Error('Signature integer too long');
+      output.set(raw, start + 32 - raw.length);
+    }
+    if (offset !== der.length) throw Error('Trailing signature bytes');
+    return output;
+  }
+  document.querySelector('#register').onclick = async () => {
+    try {
+      const credential = await navigator.credentials.create({publicKey:{
+        challenge:nonce(),
+        rp:{id:location.hostname,name:'Local fixture'},
+        user:{id:new Uint8Array([1,2,3,4]),name:'fixture@example.test',displayName:'Fixture account'},
+        pubKeyCredParams:[{type:'public-key',alg:-7}],
+        authenticatorSelection:{residentKey:'required',userVerification:'required'},
+        attestation:'none',
+        timeout:1000,
+      }});
+      registered=credential.rawId;
+      verificationKey=await crypto.subtle.importKey('spki',credential.response.getPublicKey(),
+        {name:'ECDSA',namedCurve:'P-256'},false,['verify']);
+      status.textContent='Registration completed';
+    } catch (_) {
+      status.textContent='Registration declined';
+    }
+  };
+  document.querySelector('#signin').onclick = async () => {
+    try {
+      const challenge=nonce();
+      const assertion=await navigator.credentials.get({signal:AbortSignal.timeout(1500),publicKey:{
+        challenge,
+        rpId:location.hostname,
+        allowCredentials:[{id:registered,type:'public-key'}],
+        userVerification:'required',
+        timeout:1000,
+      }});
+      const response=assertion.response;
+      const clientData=JSON.parse(new TextDecoder().decode(response.clientDataJSON));
+      const expected=btoa(String.fromCharCode(...challenge)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+      const auth=new Uint8Array(response.authenticatorData);
+      if (clientData.type!=='webauthn.get' || clientData.origin!==location.origin ||
+          clientData.challenge!==expected || !same(auth.slice(0,32),await digest(new TextEncoder().encode(location.hostname))) ||
+          (auth[32] & 5)!==5) throw Error('Assertion scope mismatch');
+      const signed=new Uint8Array(auth.length+32);
+      signed.set(auth);
+      signed.set(await digest(response.clientDataJSON),auth.length);
+      if (!(await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},verificationKey,p1363(response.signature),signed))) {
+        throw Error('Invalid signature');
+      }
+      status.textContent='Assertion verified';
+    } catch (_) {
+      status.textContent='Assertion declined';
+    }
+  };
+</script>

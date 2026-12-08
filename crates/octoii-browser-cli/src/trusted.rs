@@ -1,12 +1,60 @@
 use std::{path::PathBuf, sync::Arc};
 
 use octoii_browser_bridge::{ControlEvent, ControlHandler, ControlOutput, ControlReply, ControlRequest, ControlSubscription};
-use octoii_browser_cdp::HostBackend;
+use octoii_browser_cdp::{HostBackend, webauthn::PasskeyVault};
 use octoii_browser_core::{BoxFuture, BrowserError, BrowserHandle, HandoffState, ScreenshotArtifact};
 use serde_json::json;
 use tokio::sync::broadcast;
 
-pub(crate) struct HostControl(pub(crate) Arc<HostBackend>);
+pub(crate) struct HostControl {
+    pub(crate) host: Arc<HostBackend>,
+    pub(crate) vault: Box<dyn PasskeyVault>,
+}
+
+impl HostControl {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new(host: Arc<HostBackend>) -> Self {
+        Self {
+            host,
+            vault: Box::new(octoii_browser_cdp::webauthn::KeychainPasskeyVault::default()),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn new(host: Arc<HostBackend>) -> Self {
+        Self {
+            host,
+            vault: Box::new(UnavailableVault),
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+struct UnavailableVault;
+
+#[cfg(not(target_os = "macos"))]
+impl PasskeyVault for UnavailableVault {
+    fn store_key(&self, _: octoii_browser_core::PasskeyRecordMeta, _: zeroize::Zeroizing<Vec<u8>>) -> Result<(), BrowserError> {
+        Err(missing_vault())
+    }
+    fn load_key(&self, _: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, BrowserError> {
+        Err(missing_vault())
+    }
+    fn increment_sign_count(&self, _: &str, _: u32) -> Result<(), BrowserError> {
+        Err(missing_vault())
+    }
+    fn list_meta(&self) -> Result<Vec<octoii_browser_core::PasskeyRecordMeta>, BrowserError> {
+        Err(missing_vault())
+    }
+    fn revoke(&self, _: &str) -> Result<(), BrowserError> {
+        Err(missing_vault())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn missing_vault() -> BrowserError {
+    BrowserError::BackendUnavailable("no platform passkey vault is configured".into())
+}
 
 enum Events {
     Handoffs(broadcast::Receiver<(BrowserHandle, HandoffState)>),
@@ -59,7 +107,7 @@ async fn receive<T: Clone>(receiver: &mut broadcast::Receiver<T>) -> Option<T> {
 impl ControlHandler for HostControl {
     fn execute(&self, request: ControlRequest) -> BoxFuture<'_, ControlReply> {
         Box::pin(async move {
-            let host = &self.0;
+            let host = &self.host;
             let result = match request {
                 ControlRequest::SecretFill(request) => {
                     host.secret_fill(request).await?;
@@ -96,6 +144,32 @@ impl ControlHandler for HostControl {
                 } => {
                     json!(host.resolve_handoff(&handle, &handoff_id, resolution).await?)
                 }
+                ControlRequest::PasskeyList => json!({"credentials":self.vault.list_meta()?}),
+                ControlRequest::PasskeyRevoke { credential_id } => {
+                    host.revoke_agent_passkey(self.vault.as_ref(), &credential_id).await?;
+                    json!({"revoked":true})
+                }
+                ControlRequest::PasskeyRegister {
+                    handle,
+                    approval,
+                    label,
+                    trigger_ref_id,
+                } => {
+                    json!(
+                        host.register_agent_passkey(self.vault.as_ref(), &handle, approval, &label, &trigger_ref_id)
+                            .await?
+                    )
+                }
+                ControlRequest::PasskeyAssert {
+                    handle,
+                    approval,
+                    trigger_ref_id,
+                } => {
+                    json!(
+                        host.assert_agent_passkey(self.vault.as_ref(), &handle, approval, &trigger_ref_id)
+                            .await?
+                    )
+                }
                 ControlRequest::CloseSessionTabs { owner_session } => json!({"closed":host.close_session_tabs(&owner_session).await?}),
             };
             Ok(ControlOutput::Reply(result))
@@ -103,7 +177,7 @@ impl ControlHandler for HostControl {
     }
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
-        Box::pin(self.0.shutdown())
+        Box::pin(self.host.shutdown())
     }
 }
 
