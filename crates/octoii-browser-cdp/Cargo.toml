@@ -10,15 +10,16 @@ publish.workspace = true
 description = "Pure-Rust headless Chromium isolation launcher and pipe CDP client."
 
 [dependencies]
-bytes.workspace = true
+base64.workspace = true
+blake3.workspace = true
+libc.workspace = true
 octoii-browser-core.workspace = true
 png.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 url.workspace = true
 
 [lints]

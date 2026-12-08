@@ -10,8 +10,9 @@ publish.workspace = true
 description = "Pure-Rust browser automation contracts, OriginPolicy, and Sanitizer for AI agents."
 
 [dependencies]
+base64.workspace = true
+regex.workspace = true
 blake3.workspace = true
-hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

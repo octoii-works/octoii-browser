@@ -25,7 +25,7 @@ AI Agent 驱动浏览器存在两类本质不同但互补的场景：
 ### 核心设计决策
 
 - **纯 Rust 最小底座**：Rust workspace 覆盖契约、Pipe CDP、Native Messaging / UDS 桥接、MCP Server 与统一 CLI；Chromium 扩展仅包含轻量 Manifest V3 TypeScript 代码。
-- **双路径统一抽象**：`Host` 与 `UserBrowser` 共享同一套 `BrowserBackend` trait、`PageView` 观测模型、封闭 `BrowserAction` 集合、`OriginPolicy` 安全策略与 `Sanitizer` 脱敏管道。
+- **双路径统一抽象**：`Host` 与 `UserBrowser` 共享同一套 `BrowserBackend` trait、`PageView` 观测模型、封闭 `BrowserAction` 集合、`OriginPolicy` 地址判定与 `Sanitizer` 脱敏管道。Host 在出站连接前执行策略，UserBrowser 在授予和使用 Agent 标签租约时执行策略。
 - **零 TCP 监听端口**：
   - `Host` 路径使用 Chromium `--remote-debugging-pipe`（私有 Unix pipe fd 3/4），无任何 TCP 监听套接字。
   - `UserBrowser` 路径使用 Chrome Native Messaging（OS stdio pipe）+ `0600` Unix Domain Socket（强制 peer UID 校验），彻底消除本地任意进程可连接的 `127.0.0.1` 控制面。
@@ -158,7 +158,7 @@ octoii-browser/
 
 ### 3.5 `OriginPolicy`（默认 Fail-Closed Origin & SSRF 防火墙）
 
-`OriginPolicy` 在 `open`、`Navigate`、以及后端每次重定向/子资源跳转检查点强制执行：
+`OriginPolicy` 用于两条路径的 `open` 和 `Navigate`。Host 在每次 HTTP(S) 请求发出前检查目的 IP，重定向与子资源逐次检查。UserBrowser 还在借出、读取、操作和 Continue 时校验顶层文档，越界时撤销租约。用户授权操作后，页面仍由日用 Chromium 发起自己的网络请求，沿用该浏览器的网络策略。Native Messaging 与 MV3 六项权限只能约束 Agent 与标签页的交互。
 
 1. **Scheme 白名单**：仅允许 `http` 与 `https`（可选 `allow_about_blank: bool`，默认 `false`）。一律拒绝 `file:`、`chrome:`、`chrome-extension:`、`edge:`、`javascript:`、`data:`、`blob:`、`ftp:`、`ws:`、`wss:`。
 2. **SSRF 地址封锁**（同时检查 URL host 字面量与解析后的 `IpAddr`）：
@@ -225,7 +225,7 @@ octoii-browser/
   - 环形诊断缓冲区（默认最多保留 500 条 console / 200 条 pageerror / 500 条 network，分配单调 `seq: u64`），观测时按 `diag_cursor` 增量吐出并经 `Sanitizer` 清洗。
 - 重定向与导航防护：
   - `open` / `Navigate` 前先过 `OriginPolicy::check_url` 与异步 DNS 解析后的 `OriginPolicy::check_resolved_ip`。
-  - 启用 `Fetch.enable`（仅拦截主文档导航请求或校验 `Network.requestWillBeSent` + `Fetch.requestPaused`），对 30x 重定向目标再次校验 `OriginPolicy`，违规跳转直接 `Fetch.failRequest(BlockedByClient)`，彻底堵死 DNS/302 SSRF 绕过。
+  - Chromium 的直接网络请求关闭。通过 `Fetch.enable` 拦截 HTTP(S) 请求，由 Rust 在解析并校验 DNS 后使用选中的地址建立连接，再通过私有 CDP pipe 提交响应。HTTP 客户端禁用自动重定向；校验 30x 目标后，Chromium 发起的下一跳再次走上述检查。拒绝通过 `Fetch.failRequest(BlockedByClient)` 返回。
 - 截图边界：
   - 调用 `Page.captureScreenshot(format="png")`，使用 `png` crate 校验合法 PNG 头与尺寸，若字节数超过 `max_screenshot_bytes`，返回明确 `BrowserError::PayloadTooLarge` 或按视口比例裁剪/重编码控制在预算内，并计算 `blake3_hex`。
 
@@ -258,7 +258,7 @@ octoii-browser/
 
 - `TabLeaseKind`:
   - `AgentOwned { group_id: Option<i64>, label: Option<String>, idle_ttl: Duration }`：由 `open` 创建，放入折叠的 `"Octoii Agents"` Tab Group，受 `OriginPolicy` 持续约束，超时空闲自动关闭。
-  - `UserLent { lent_origin: String }`：由用户在扩展 popup 点击 `Lend this tab` 显式授予，**单标签页 + 单 Origin 锁定**（若页面跨出该 origin，则只允许重新过 `OriginPolicy` 或自动撤销租约）。
+  - `UserLent { lent_origin: String }`：由用户在扩展 popup 点击 `Lend this tab` 显式授予，**单标签页 + 单 Origin 锁定**（若页面跨出该 origin，则自动撤销租约，由用户按需重新借出）。
 - **核心不变量**：
   - 扩展严禁上报未授权标签页列表；
   - `BridgeDaemon` 在转发任何 `observe` / `act` / `handoff` / `close` 前先查 `TabLeaseTable`，未命中一律返回 `BrowserError::TabNotLeased`；
@@ -363,7 +363,7 @@ Active ──request_handoff──▶ WaitingForHuman ──Continue──▶ Ac
   - 连接 `chrome.runtime.connectNative("dev.octoii.browser")`，断线指数退避重连。
   - 维护 `leasedTabs: Map<number, LeaseMeta>`；启动时仅上报 `ExtensionHello`，**绝不**调用 `chrome.tabs.query({})` 向宿主张贴未授权标签页。
   - 处理 `open`：创建非激活标签页，将其归入折叠的 `"Octoii Agents"` Tab Group（`color: "blue"`, `collapsed: true`），并在该 tab 注册租约。
-  - 处理 `observe` / `act`：校验 `tabId` 在 `leasedTabs` 内 → 通过 `chrome.scripting.executeScript` 调用 `content-driver` 执行；截图通过 `chrome.tabs.captureVisibleTab`（仅在可见/聚焦时）采集并控大小。
+  - 处理 `observe` / `act`：校验 `tabId` 在 `leasedTabs` 内，校验顶层文档的当前和待提交 URL，并将脚本操作约束到该文档 → 通过 `chrome.scripting.executeScript` 调用 `content-driver` 执行；截图通过 `chrome.tabs.captureVisibleTab`（仅在可见/聚焦时）采集并控大小。
   - 处理 `handoff.begin`：激活目标 tab、聚焦所在窗口、向页面注入顶部 Handoff Banner，并将用户点击的 `Continue` / `Reclaim` 回传给 `native-host`。
   - 监听 `chrome.tabs.onRemoved`：租约标签页关闭时立即上报 `TabClosed` 并撤销租约。
 - `extension/src/content-driver.ts`：

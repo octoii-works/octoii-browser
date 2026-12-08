@@ -1,0 +1,390 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::eval_digest;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserLocation {
+    Host,
+    UserBrowser,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserHandle {
+    pub id: String,
+    pub location: BrowserLocation,
+    pub target_id: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+    pub device_scale_factor: f32,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 800,
+            device_scale_factor: 1.0,
+        }
+    }
+}
+
+impl Viewport {
+    /// # Errors
+    /// Returns a policy error if the viewport is outside the supported range.
+    pub fn validate(self) -> Result<(), BrowserError> {
+        if (320..=4096).contains(&self.width) && (320..=4096).contains(&self.height) && (0.5..=2.0).contains(&self.device_scale_factor) {
+            Ok(())
+        } else {
+            Err(BrowserError::PolicyDenied("viewport out of range".into()))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRequest {
+    pub url: String,
+    pub location: BrowserLocation,
+    pub viewport: Option<Viewport>,
+    pub label: Option<String>,
+    pub idle_ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ObserveRequest {
+    pub include_text: bool,
+    pub include_a11y: bool,
+    pub include_screenshot: bool,
+    pub diag_cursor: Option<u64>,
+    pub max_text_bytes: usize,
+    pub max_a11y_nodes: usize,
+    pub max_screenshot_bytes: usize,
+}
+
+impl Default for ObserveRequest {
+    fn default() -> Self {
+        Self {
+            include_text: true,
+            include_a11y: true,
+            include_screenshot: false,
+            diag_cursor: None,
+            max_text_bytes: 32_768,
+            max_a11y_nodes: 250,
+            max_screenshot_bytes: 1_048_576,
+        }
+    }
+}
+
+impl ObserveRequest {
+    #[must_use]
+    pub fn bounded(self) -> Self {
+        Self {
+            max_text_bytes: self.max_text_bytes.min(256_000),
+            max_a11y_nodes: self.max_a11y_nodes.min(1_000),
+            max_screenshot_bytes: self.max_screenshot_bytes.min(4_194_304),
+            ..self
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct A11yNode {
+    pub ref_id: String,
+    pub role: String,
+    pub name: String,
+    pub value: Option<String>,
+    pub description: Option<String>,
+    pub focused: bool,
+    pub disabled: bool,
+    pub interactive: bool,
+    pub parent_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticsBatch {
+    pub console: Vec<ConsoleEntry>,
+    pub page_errors: Vec<PageError>,
+    pub network: Vec<NetworkEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleEntry {
+    pub seq: u64,
+    pub level: String,
+    pub text: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageError {
+    pub seq: u64,
+    pub message: String,
+    pub source: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkEntry {
+    pub seq: u64,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub resource_type: String,
+    pub failed_reason: Option<String>,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenshotArtifact {
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(with = "base64_bytes")]
+    pub png_bytes: Vec<u8>,
+    pub blake3_hex: String,
+}
+
+mod base64_bytes {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD.decode(String::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageView {
+    pub handle: BrowserHandle,
+    pub url: String,
+    pub title: String,
+    pub epoch: u64,
+    pub text: Option<String>,
+    pub text_truncated: bool,
+    pub a11y: Vec<A11yNode>,
+    pub a11y_truncated: bool,
+    pub screenshot: Option<ScreenshotArtifact>,
+    pub diagnostics: DiagnosticsBatch,
+    pub next_diag_cursor: u64,
+    pub handoff: Option<HandoffState>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Middle,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyModifier {
+    Alt,
+    Ctrl,
+    Meta,
+    Shift,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BrowserAction {
+    Navigate {
+        url: String,
+    },
+    Back,
+    Forward,
+    Reload {
+        #[serde(default)]
+        ignore_cache: bool,
+    },
+    Click {
+        ref_id: String,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "one")]
+        click_count: u8,
+    },
+    Type {
+        ref_id: String,
+        text: String,
+        #[serde(default)]
+        clear_first: bool,
+        #[serde(default)]
+        submit: bool,
+    },
+    Press {
+        key: String,
+        #[serde(default)]
+        modifiers: std::collections::BTreeSet<KeyModifier>,
+    },
+    Select {
+        ref_id: String,
+        values: Vec<String>,
+    },
+    Hover {
+        ref_id: String,
+    },
+    Scroll {
+        delta_x: i32,
+        delta_y: i32,
+        ref_id: Option<String>,
+    },
+    Upload {
+        ref_id: String,
+        paths: Vec<String>,
+    },
+    Resize {
+        viewport: Viewport,
+    },
+    Dialog {
+        accept: bool,
+        prompt_text: Option<String>,
+    },
+    Eval {
+        script: String,
+        approval_digest: String,
+    },
+}
+
+const fn one() -> u8 {
+    1
+}
+
+impl BrowserAction {
+    /// # Errors
+    /// Returns a policy error for invalid action data or an unmatched Eval digest.
+    pub fn validate(&self) -> Result<(), BrowserError> {
+        match self {
+            Self::Eval { script, approval_digest } if eval_digest(script) != *approval_digest => Err(BrowserError::EvalApprovalMismatch),
+            Self::Resize { viewport } => viewport.validate(),
+            Self::Click { click_count, .. } if !(1..=3).contains(click_count) => {
+                Err(BrowserError::PolicyDenied("click_count must be in 1..=3".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionResult {
+    pub value: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffReason {
+    Login,
+    TwoFactor,
+    Passkey,
+    Captcha,
+    Payment,
+    Permission,
+    Custom(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffRequest {
+    pub reason: HandoffReason,
+    pub instructions: String,
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HandoffState {
+    Active,
+    WaitingForHuman {
+        handoff_id: String,
+        reason: HandoffReason,
+        instructions: String,
+        started_at_ms: u64,
+    },
+    Resumed {
+        handoff_id: String,
+        resolved_at_ms: u64,
+    },
+    Reclaimed {
+        handoff_id: String,
+        resolved_at_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffResolution {
+    Continue,
+    Reclaim,
+}
+
+#[derive(Debug, Clone, Error, Serialize, Deserialize)]
+#[serde(tag = "code", content = "detail", rename_all = "snake_case")]
+pub enum BrowserError {
+    #[error("origin or operation denied: {0}")]
+    PolicyDenied(String),
+    #[error("invalid browser URL")]
+    InvalidUrl,
+    #[error("tab is not leased")]
+    TabNotLeased,
+    #[error("browser handle not found")]
+    HandleNotFound,
+    #[error("element reference is stale")]
+    StaleElementRef,
+    #[error("tab is waiting for the human")]
+    HandoffPending,
+    #[error("the human reclaimed the tab")]
+    HandoffReclaimed,
+    #[error("Eval approval digest does not match")]
+    EvalApprovalMismatch,
+    #[error("browser payload exceeds its size limit")]
+    PayloadTooLarge,
+    #[error("browser operation timed out")]
+    Timeout,
+    #[error("browser backend unavailable: {0}")]
+    BackendUnavailable(String),
+    #[error("browser protocol error: {0}")]
+    Protocol(String),
+    #[error("browser I/O error: {0}")]
+    Io(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_approval_is_bound_to_the_exact_script() {
+        let script = "1 + 2";
+        let action = |source: &str| BrowserAction::Eval {
+            script: source.into(),
+            approval_digest: eval_digest(script),
+        };
+        assert!(action(script).validate().is_ok());
+        assert!(matches!(action("1 + 2 ").validate(), Err(BrowserError::EvalApprovalMismatch)));
+    }
+}
