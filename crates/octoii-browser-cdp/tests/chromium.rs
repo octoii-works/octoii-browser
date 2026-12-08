@@ -1,6 +1,6 @@
-use std::time::Duration;
+use std::{os::unix::fs::PermissionsExt, time::Duration};
 
-use octoii_browser_cdp::{HostBackend, discover_chromium};
+use octoii_browser_cdp::{HostBackend, HostOptions, discover_chromium};
 use octoii_browser_core::{
     BrowserAction, BrowserBackend, BrowserError, BrowserLocation, MouseButton, ObserveRequest, OpenRequest, OriginPolicy, eval_digest,
 };
@@ -23,7 +23,13 @@ async fn real_chromium_round_trip() {
     let server = tokio::spawn(serve(site, denied_url.clone()));
     let mut policy = OriginPolicy::default();
     policy.allowed_loopback_ports.insert(port);
-    let host = HostBackend::launch_with(&binary, policy).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let options = HostOptions {
+        data_directory: root.path().into(),
+        ..HostOptions::default()
+    };
+    let host = HostBackend::with_binary(&binary, policy, options).unwrap();
     let root = format!("http://127.0.0.1:{port}");
     let open = |url: String| OpenRequest {
         url,
@@ -67,7 +73,7 @@ async fn real_chromium_round_trip() {
             }
         )
         .await,
-        Err(BrowserError::PolicyDenied(_))
+        Err(BrowserError::HandoffRequired(_))
     ));
     let button = view.a11y.into_iter().find(|node| node.role == "button").unwrap();
     let click = BrowserAction::Click {

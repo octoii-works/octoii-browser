@@ -1,0 +1,243 @@
+use std::collections::HashMap;
+
+use octoii_browser_core::{A11yCandidate, A11yNode, BrowserError, ObserveRequest, Sanitizer, compress_a11y};
+use serde_json::{Value, json};
+
+use crate::page::{CdpPage, CdpTransport, Document, ElementRef};
+
+pub(crate) const OBSERVE_PAGE: &str = r"
+    function(includeText) {
+        const root = document.scrollingElement;
+        return {title:document.title, text:includeText ? (document.body?.innerText ?? '').slice(0,256001) : null,
+            viewport:{width:innerWidth,height:innerHeight,scroll_x:Math.round(scrollX),scroll_y:Math.round(scrollY),
+                scroll_width:root?.scrollWidth ?? innerWidth,scroll_height:root?.scrollHeight ?? innerHeight}};
+    }
+";
+
+pub(crate) const HANDOFF_REASON: &str = r#"
+    function(element) {
+        if (!(element instanceof Element)) return null;
+        const scope = element.closest('form') ?? element;
+        if (scope.matches('[data-sitekey],iframe[src*="captcha"]') ||
+            scope.querySelector('[data-sitekey],iframe[src*="captcha"]')) return 'captcha';
+        const inputs = scope === element ? [scope] : Array.from(scope.elements ?? []);
+        for (const input of inputs) {
+            const autocomplete = (input.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/);
+            if (autocomplete.includes('one-time-code')) return 'two_factor';
+            if (autocomplete.some(word => word.startsWith('cc-'))) return 'payment';
+            if (input.type === 'password' || autocomplete.some(word =>
+                word === 'current-password' || word === 'new-password')) return 'login';
+        }
+        return null;
+    }
+"#;
+
+pub(crate) const ELEMENT_GEOMETRY: &str = r"
+    function() {
+        const doc = this.ownerDocument;
+        const view = doc?.defaultView;
+        const element = this.nodeType === 1 ? this : this.parentElement;
+        if (!view || !element?.isConnected) return null;
+        const r = element.getBoundingClientRect();
+        let left = r.left, topEdge = r.top;
+        let within = r.bottom > 0 && r.right > 0 && left < view.innerWidth && topEdge < view.innerHeight;
+        for (let win = view; win !== win.top;) {
+            const frame = win.frameElement;
+            if (!frame) return null;
+            const bounds = frame.getBoundingClientRect();
+            left += bounds.left + frame.clientLeft;
+            topEdge += bounds.top + frame.clientTop;
+            win = frame.ownerDocument.defaultView;
+            within &&= bounds.bottom > 0 && bounds.right > 0 && bounds.left < win.innerWidth && bounds.top < win.innerHeight;
+        }
+        const style = view.getComputedStyle(element);
+        const shown = r.width > 0 && r.height > 0 && style.visibility === 'visible' && style.opacity !== '0';
+        const autocomplete = (element.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/);
+        const sensitive = element.type === 'password' || autocomplete.some(word =>
+            word === 'one-time-code' || word === 'current-password' || word === 'new-password' || word.startsWith('cc-'));
+        return {visible: shown && within, sensitive,
+            x:Math.round(left + r.width / 2), y:Math.round(topEdge + r.height / 2), left, top:topEdge, width:r.width,height:r.height};
+    }
+";
+
+pub(crate) const OVERLAY: &str = r"
+    function(marks) {
+        globalThis.octoiiScreenshotOverlay?.remove();
+        const layer = document.createElement('div');
+        layer.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none';
+        const shadow = layer.attachShadow({mode:'closed'});
+        for (const mark of marks) {
+            const badge = document.createElement('span');
+            badge.style.cssText = 'position:absolute;left:'+mark.left+'px;top:'+mark.top+
+                'px;background:#16428c;color:white;font:11px sans-serif;padding:2px;border-radius:2px';
+            badge.textContent = mark.ref_id;
+            shadow.append(badge);
+        }
+        const pending = [document];
+        for (let root = pending.pop(); root; root = pending.pop()) {
+            for (const field of root.querySelectorAll('*')) {
+                if (field.shadowRoot) pending.push(field.shadowRoot);
+                let unobservedFrame = false;
+                if (field.localName === 'iframe') {
+                    if (field.contentDocument) pending.push(field.contentDocument);
+                    else unobservedFrame = true;
+                }
+                const autocomplete = (field.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/);
+                if (!unobservedFrame && field.type !== 'password' && !autocomplete.some(word =>
+                    word === 'one-time-code' || word === 'current-password' || word === 'new-password' || word.startsWith('cc-'))) continue;
+                const bounds = field.getBoundingClientRect();
+                let left = bounds.left, top = bounds.top;
+                for (let win = field.ownerDocument.defaultView; win && win !== window;) {
+                    const frame = win.frameElement;
+                    if (!frame) break;
+                    const rect = frame.getBoundingClientRect();
+                    left += rect.left + frame.clientLeft; top += rect.top + frame.clientTop;
+                    win = frame.ownerDocument.defaultView;
+                }
+                const mask = document.createElement('span');
+                mask.style.cssText = 'position:absolute;background:#212121;left:'+left+'px;top:'+top+
+                    'px;width:'+bounds.width+'px;height:'+bounds.height+'px';
+                shadow.append(mask);
+            }
+        }
+        document.documentElement.append(layer);
+        globalThis.octoiiScreenshotOverlay = layer;
+        setTimeout(() => layer.remove(), 3500);
+    }
+";
+
+pub(crate) struct Snapshot {
+    pub(crate) a11y: Vec<A11yNode>,
+    pub(crate) refs: HashMap<String, ElementRef>,
+    pub(crate) truncated: bool,
+    pub(crate) marks: Value,
+}
+
+impl<T: CdpTransport> CdpPage<T> {
+    pub(crate) async fn accessibility(&self, document: &Document, request: ObserveRequest) -> Result<Snapshot, BrowserError> {
+        let mut refs = HashMap::new();
+        if !request.include_a11y {
+            return Ok(Snapshot {
+                a11y: Vec::new(),
+                refs,
+                truncated: false,
+                marks: json!([]),
+            });
+        }
+        let mut nodes = Vec::new();
+        self.frame_tree(document, &mut nodes, &mut refs).await?;
+        let (mut a11y, truncated) = compress_a11y(nodes, request.max_a11y_nodes);
+        let mut marks = Vec::new();
+        for node in &mut a11y {
+            let Some(reference) = refs.get(&node.ref_id) else {
+                node.value = None;
+                continue;
+            };
+            let Ok(geometry) = self.element_function(*reference, ELEMENT_GEOMETRY, vec![]).await else {
+                node.value = None;
+                continue;
+            };
+            node.in_viewport = geometry["visible"] == true;
+            if geometry["sensitive"] != false {
+                node.value = None;
+            }
+            if request.annotate_screenshot && node.interactive && node.in_viewport {
+                marks.push(json!({"ref_id":node.ref_id, "left":geometry["left"], "top":geometry["top"]}));
+            }
+        }
+        Ok(Snapshot {
+            a11y,
+            refs,
+            truncated,
+            marks: json!(marks),
+        })
+    }
+
+    async fn frame_tree(
+        &self,
+        document: &Document,
+        nodes: &mut Vec<A11yCandidate>,
+        refs: &mut HashMap<String, ElementRef>,
+    ) -> Result<(), BrowserError> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        let frame_tree = &tree["frameTree"];
+        self.append_frame(document, nodes, refs).await?;
+        let mut child_frames: Vec<_> = frame_tree["childFrames"].as_array().into_iter().flatten().collect();
+        while let Some(tree) = child_frames.pop() {
+            let Ok(child) = self.frame_document(&tree["frame"], document.epoch).await else {
+                continue;
+            };
+            self.append_frame(&child, nodes, refs).await?;
+            child_frames.extend(tree["childFrames"].as_array().into_iter().flatten());
+        }
+        Ok(())
+    }
+
+    async fn append_frame(
+        &self,
+        document: &Document,
+        nodes: &mut Vec<A11yCandidate>,
+        refs: &mut HashMap<String, ElementRef>,
+    ) -> Result<(), BrowserError> {
+        let _ = self.call("DOM.getDocument", json!({"depth":0,"pierce":true})).await?;
+        let result = self
+            .call("Accessibility.getFullAXTree", json!({"frameId":document.frame_id}))
+            .await?;
+        let Some(ax) = result["nodes"].as_array() else { return Ok(()) };
+        let start = nodes.len();
+        let indices: HashMap<_, _> = ax
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| node["nodeId"].as_str().map(|id| (id, start + index)))
+            .collect();
+        for entry in ax {
+            let index = nodes.len();
+            let reference = format!("e{}-{}", document.epoch, index + 1);
+            if let Some(backend_id) = entry["backendDOMNodeId"].as_u64() {
+                refs.insert(
+                    reference.clone(),
+                    ElementRef {
+                        backend_id,
+                        context: document.context,
+                    },
+                );
+            }
+            nodes.push(candidate(entry, reference, &indices));
+        }
+        Ok(())
+    }
+}
+
+fn candidate(entry: &Value, reference: String, indices: &HashMap<&str, usize>) -> A11yCandidate {
+    let clean = |value: &Value| value.as_str().map(|text| Sanitizer::sanitize_text(text, 2_048).0);
+    let property = |name: &str| {
+        entry["properties"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|property| property["name"] == name && property["value"]["value"] == true)
+    };
+    let disabled = property("disabled");
+    let role = clean(&entry["role"]["value"]).unwrap_or_default();
+    let interactive = !disabled
+        && (property("focusable")
+            || matches!(
+                role.as_str(),
+                "button" | "link" | "checkbox" | "radio" | "combobox" | "menuitem" | "textbox"
+            ));
+    A11yCandidate {
+        ignored: entry["ignored"] == true,
+        node: A11yNode {
+            ref_id: reference,
+            role,
+            name: clean(&entry["name"]["value"]).unwrap_or_default(),
+            value: clean(&entry["value"]["value"]),
+            description: clean(&entry["description"]["value"]),
+            focused: property("focused"),
+            disabled,
+            interactive,
+            in_viewport: false,
+            parent_index: entry["parentId"].as_str().and_then(|id| indices.get(id)).copied(),
+        },
+    }
+}

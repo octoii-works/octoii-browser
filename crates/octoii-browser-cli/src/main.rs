@@ -6,7 +6,7 @@ use std::{env, error::Error, ffi::OsString, path::PathBuf, process::ExitCode, sy
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use octoii_browser_bridge::{BridgeClient, BridgeDaemon, socket_path};
-use octoii_browser_cdp::{HostBackend, discover_chromium};
+use octoii_browser_cdp::{HostBackend, HostOptions, discover_chromium};
 use octoii_browser_core::{
     BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffReason, HandoffRequest, ObserveRequest,
     OpenRequest, OriginMode, OriginPattern, OriginPolicy, Viewport, eval_digest,
@@ -158,7 +158,7 @@ async fn run(arguments: Vec<OsString>) -> CliResult<()> {
 
 async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy) -> CliResult<()> {
     let selected: Arc<dyn BrowserBackend> = match backend {
-        Backend::Host => Arc::new(HostBackend::launch(policy).await?),
+        Backend::Host => Arc::new(HostBackend::new(policy, HostOptions::default())?),
         Backend::User => Arc::new(BridgeClient::new(socket_path(socket)?)),
         Backend::Auto => {
             if let Ok(path) = socket_path(socket)
@@ -167,7 +167,7 @@ async fn mcp(socket: Option<PathBuf>, backend: Backend, policy: OriginPolicy) ->
             {
                 Arc::new(client)
             } else {
-                Arc::new(HostBackend::launch(policy).await?)
+                Arc::new(HostBackend::new(policy, HostOptions::default())?)
             }
         }
     };

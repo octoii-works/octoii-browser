@@ -1,0 +1,210 @@
+use std::os::unix::fs::PermissionsExt;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use octoii_browser_cdp::{HostBackend, HostOptions, discover_chromium};
+use octoii_browser_core::{
+    BrowserAction, BrowserBackend, BrowserError, BrowserLocation, MouseButton, ObserveRequest, OpenRequest, OriginPolicy, ProfileMode,
+    WaitCondition,
+};
+use sha1::{Digest as _, Sha1};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+#[tokio::test]
+async fn real_chromium_preserves_browser_sessions_and_isolates_contexts() {
+    let Some(binary) = discover_chromium() else {
+        eprintln!("SKIP real Chromium session test: no browser executable found");
+        return;
+    };
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = site.local_addr().unwrap().port();
+    let server = tokio::spawn(fixture(site));
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let url = format!("http://127.0.0.1:{port}");
+    let mut policy = OriginPolicy::default();
+    policy.allowed_loopback_ports.insert(port);
+    let options = HostOptions {
+        data_directory: root.path().into(),
+        ..HostOptions::default()
+    };
+    let request = |path: &str| OpenRequest {
+        url: format!("{url}{path}"),
+        location: BrowserLocation::Host,
+        viewport: None,
+        label: None,
+        idle_ttl_secs: None,
+    };
+    let ephemeral = HostBackend::with_binary(&binary, policy.clone(), options.clone()).unwrap();
+    let first = ephemeral.open(request("/login")).await.unwrap();
+    ephemeral
+        .act(
+            &first,
+            BrowserAction::Navigate {
+                url: format!("{url}/session"),
+            },
+        )
+        .await
+        .unwrap();
+    let view = ephemeral.observe(&first, ObserveRequest::default()).await.unwrap();
+    assert!(view.text.unwrap().contains("signed in"));
+    assert!(!serde_json::to_string(&view.diagnostics).unwrap().contains("cookie-value"));
+    let second = ephemeral.open(request("/session")).await.unwrap();
+    assert!(
+        ephemeral
+            .observe(&second, ObserveRequest::default())
+            .await
+            .unwrap()
+            .text
+            .unwrap()
+            .contains("signed out")
+    );
+    let stream = ephemeral.open(request("/stream")).await.unwrap();
+    for text in ["websocket-ok", "sse-ok"] {
+        ephemeral
+            .act(
+                &stream,
+                BrowserAction::Wait {
+                    condition: WaitCondition::Text { text: text.into() },
+                    timeout_ms: Some(5_000),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    exercise_artifacts(&ephemeral, request("/actions"), &url).await;
+    ephemeral.shutdown().await;
+
+    let options = HostOptions {
+        profile: ProfileMode::Named("isolated-test".into()),
+        ..options
+    };
+    let first = HostBackend::with_binary(&binary, policy.clone(), options.clone()).unwrap();
+    first.open(request("/login")).await.unwrap();
+    first.shutdown().await;
+    let restarted = HostBackend::with_binary(&binary, policy, options).unwrap();
+    let restored = restarted.open(request("/session")).await.unwrap();
+    let view = restarted.observe(&restored, ObserveRequest::default()).await.unwrap();
+    assert!(view.text.unwrap().contains("signed in"));
+    restarted.shutdown().await;
+    server.abort();
+}
+
+async fn exercise_artifacts(host: &HostBackend, request: OpenRequest, url: &str) {
+    let tab = host.open(request).await.unwrap();
+    let view = host
+        .observe(
+            &tab,
+            ObserveRequest {
+                include_screenshot: true,
+                annotate_screenshot: true,
+                ..ObserveRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(view.screenshot.unwrap().mime_type, "image/png");
+    let reference = |name| {
+        view.a11y
+            .iter()
+            .find(|node| node.name == name && node.interactive)
+            .unwrap()
+            .ref_id
+            .clone()
+    };
+    let click = |name| BrowserAction::Click {
+        ref_id: reference(name),
+        button: MouseButton::Left,
+        click_count: 1,
+    };
+    assert!(matches!(
+        host.act(&tab, click("Covered")).await,
+        Err(BrowserError::ElementObscured(_))
+    ));
+    let popup = host.act(&tab, click("Popup")).await.unwrap().spawned_handle.unwrap();
+    let observed = host.observe(&popup, ObserveRequest::default()).await.unwrap();
+    assert!(observed.text.unwrap().contains("popup body"));
+    let result = host
+        .act(
+            &tab,
+            BrowserAction::Navigate {
+                url: format!("{url}/download"),
+            },
+        )
+        .await
+        .unwrap();
+    let download = result.download.unwrap();
+    assert_eq!(download.filename, "fixture.txt");
+    assert_eq!(std::fs::read(download.path).unwrap(), b"download body");
+}
+
+async fn fixture(site: TcpListener) {
+    while let Ok((mut stream, _)) = site.accept().await {
+        tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") && bytes.len() < 65_536 {
+                let Ok(byte) = stream.read_u8().await else { return };
+                bytes.push(byte);
+            }
+            let raw = String::from_utf8_lossy(&bytes);
+            if let Some(key) = raw.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-websocket-key").then_some(value.trim())
+            }) {
+                let accept = STANDARD.encode(Sha1::digest(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+                let response = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(b"\x81\x02ok").await;
+                return;
+            }
+            let request = raw.to_ascii_lowercase();
+            let (media, extra, body) = if request.starts_with("get /login ") {
+                (
+                    "text/html",
+                    "Set-Cookie: fixture=cookie-value; Max-Age=1200; Path=/; HttpOnly\r\n",
+                    "Login fixture",
+                )
+            } else if request.starts_with("get /actions ") {
+                (
+                    "text/html",
+                    "",
+                    r#"<!doctype html><button style="position:absolute;left:8px;top:8px">Covered</button>
+                    <div style="position:absolute;left:0;top:0;width:100px;height:40px;z-index:1;background:white"></div>
+                    <a style="position:absolute;left:8px;top:80px" href="/popup" target="_blank" rel="opener">Popup</a>"#,
+                )
+            } else if request.starts_with("get /popup ") {
+                ("text/html", "", "popup body")
+            } else if request.starts_with("get /download ") {
+                (
+                    "text/plain",
+                    "Content-Disposition: attachment; filename=fixture.txt\r\n",
+                    "download body",
+                )
+            } else if request.starts_with("get /stream ") {
+                (
+                    "text/html",
+                    "",
+                    r"<!doctype html><main></main><script>
+                    new WebSocket('ws://' + location.host + '/ws').onmessage = e => document.querySelector('main').append('websocket-' + e.data);
+                    new EventSource('/events').onmessage = e => document.querySelector('main').append('sse-' + e.data);
+                </script>",
+                )
+            } else if request.starts_with("get /events ") {
+                ("text/event-stream", "", "data: ok\n\n")
+            } else if request.contains("cookie: fixture=cookie-value") {
+                ("text/html", "", "signed in")
+            } else {
+                ("text/html", "", "signed out")
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {media}\r\nContent-Length: {}\r\n{extra}\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+    }
+}

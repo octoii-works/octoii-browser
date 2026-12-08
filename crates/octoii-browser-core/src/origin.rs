@@ -159,6 +159,9 @@ impl OriginPolicy {
     /// Returns an error for a forbidden address, including IPv4 carried in IPv6.
     pub fn check_resolved_ip(&self, url: &Url, address: IpAddr) -> Result<(), BrowserError> {
         let address = address.to_canonical();
+        if metadata_ip(address) {
+            return Err(denied());
+        }
         if address.is_loopback() {
             return if is_loopback_host(url)
                 && url
@@ -205,12 +208,19 @@ fn ensure_web_url(url: &Url) -> Result<(), BrowserError> {
 }
 
 fn allowed_lent_ip(address: IpAddr) -> bool {
+    if metadata_ip(address) {
+        return false;
+    }
     public_ip(address)
         || address.is_loopback()
         || match address {
             IpAddr::V4(ip) => ip.is_private(),
             IpAddr::V6(ip) => ip.is_unique_local(),
         }
+}
+
+fn metadata_ip(address: IpAddr) -> bool {
+    matches!(address, IpAddr::V6(ip) if ip.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254])
 }
 
 fn public_ip(address: IpAddr) -> bool {
@@ -292,6 +302,7 @@ mod tests {
             "javascript:alert(1)",
             "http://169.254.169.254",
             "http://[fe80::1]",
+            "http://[fd00:ec2::254]",
             "http://[::ffff:169.254.169.254]",
             "http://0.0.0.0",
             "http://[::]",
@@ -324,6 +335,7 @@ mod tests {
             "http://[::]",
             "http://[::1]",
             "http://[fe80::1]",
+            "http://[fd00:ec2::254]",
             "http://[fc00::1]",
             "http://[::ffff:169.254.169.254]",
             "http://[::ffff:10.0.0.1]",

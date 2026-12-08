@@ -3,6 +3,7 @@ use std::{
     ffi::OsString,
     fs::{self, DirBuilder, File, OpenOptions},
     io,
+    net::SocketAddr,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -15,7 +16,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use octoii_browser_core::BrowserError;
+use octoii_browser_core::{BrowserError, ProfileMode};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
@@ -64,30 +65,67 @@ struct LeaseRecord {
 
 #[derive(Debug)]
 struct ProfileLease {
-    directory: TempDir,
+    directory: ProfileDirectory,
     record: File,
 }
 
+#[derive(Debug)]
+enum ProfileDirectory {
+    Temporary(TempDir),
+    Persistent(PathBuf),
+}
+
+impl ProfileDirectory {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temporary(directory) => directory.path(),
+            Self::Persistent(path) => path,
+        }
+    }
+}
+
 impl ProfileLease {
-    fn create(root: &Path) -> io::Result<Self> {
-        match DirBuilder::new().mode(0o700).create(root) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        if !private_directory(root) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "untrusted profile root"));
-        }
-        Self::prune(root)?;
-        let directory = tempfile::Builder::new()
-            .prefix("profile-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(root)?;
+    fn create(root: &Path, mode: &ProfileMode) -> io::Result<Self> {
+        ensure_private_directory(root)?;
+        let directory = match mode {
+            ProfileMode::Ephemeral => {
+                Self::prune(root)?;
+                ProfileDirectory::Temporary(
+                    tempfile::Builder::new()
+                        .prefix("profile-")
+                        .permissions(fs::Permissions::from_mode(0o700))
+                        .tempdir_in(root)?,
+                )
+            }
+            ProfileMode::Named(name) => {
+                let path = root.join(name);
+                ensure_private_directory(&path)?;
+                ProfileDirectory::Persistent(path)
+            }
+        };
         let record = OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(directory.path().join("lease.json"))?;
+        let meta = record.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o777 != 0o600 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "untrusted lease record"));
+        }
+        // SAFETY: The lock applies to a live owned descriptor held through process teardown.
+        if unsafe { libc::flock(record.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "Chromium profile already in use"));
+        }
+        if matches!(mode, ProfileMode::Named(_))
+            && let Ok(previous) = serde_json::from_reader::<_, LeaseRecord>(&record)
+            && previous.pid != std::process::id()
+            && process_exists(previous.pid)
+        {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "Chromium profile process still exists"));
+        }
         let lease = Self { directory, record };
         lease.record_pid(std::process::id())?;
         Ok(lease)
@@ -127,19 +165,17 @@ impl ProfileLease {
             if !lease.metadata().is_ok_and(|meta| meta.is_file() && meta.len() <= 256) {
                 continue;
             }
-            let Ok(record) = serde_json::from_reader::<_, LeaseRecord>(lease) else {
+            // SAFETY: The nonblocking lock applies to the open lease file.
+            if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                continue;
+            }
+            let Ok(record) = serde_json::from_reader::<_, LeaseRecord>(&lease) else {
                 continue;
             };
             if now_ms().saturating_sub(record.started_at_ms) < 30_000 {
                 continue;
             }
-            let Ok(pid) = i32::try_from(record.pid) else { continue };
-            if pid <= 1 {
-                continue;
-            }
-            // SAFETY: Signal zero only probes whether the process exists.
-            let missing = unsafe { libc::kill(pid, 0) } == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            if missing {
+            if !process_exists(record.pid) {
                 match fs::remove_dir_all(path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -148,6 +184,40 @@ impl ProfileLease {
             }
         }
         Ok(())
+    }
+}
+
+fn process_exists(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return true };
+    if pid <= 1 {
+        return true;
+    }
+    // SAFETY: Signal zero probes process identity without delivering a signal.
+    (unsafe { libc::kill(pid, 0) }) == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+pub(crate) fn ensure_private_directory(path: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).recursive(true).create(path)?;
+    if private_directory(path) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "untrusted Chromium storage directory",
+        ))
+    }
+}
+
+pub(crate) fn data_directory() -> PathBuf {
+    let home = env::home_dir().unwrap_or_else(env::temp_dir);
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/octoii-browser")
+    } else {
+        env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"))
+            .join("octoii-browser")
     }
 }
 
@@ -160,27 +230,37 @@ fn private_directory(path: &Path) -> bool {
 #[derive(Debug)]
 pub(crate) struct ChromiumProcess {
     child: Child,
+    reaped: bool,
     profile: ProfileLease,
 }
 
 impl ChromiumProcess {
-    pub(crate) fn launch(binary: &Path) -> Result<(Self, tokio::fs::File, tokio::fs::File), BrowserError> {
-        // SAFETY: geteuid has no arguments and no side effects.
-        let uid = unsafe { libc::geteuid() };
-        let profile_root = env::temp_dir().join(format!("octoii-browser-profiles-{uid}"));
-        Self::spawn(binary, &profile_root)
+    pub(crate) fn launch(
+        binary: &Path,
+        mode: &ProfileMode,
+        app_data: &Path,
+        proxy: SocketAddr,
+    ) -> Result<(Self, tokio::fs::File, tokio::fs::File), BrowserError> {
+        mode.validate()?;
+        let root = match mode {
+            ProfileMode::Named(_) => app_data.join("profiles"),
+            ProfileMode::Ephemeral => {
+                // SAFETY: geteuid has no arguments and no side effects.
+                let uid = unsafe { libc::geteuid() };
+                env::temp_dir().join(format!("octoii-browser-profiles-{uid}"))
+            }
+        };
+        Self::spawn(binary, &root, mode, proxy)
             .map_err(|error| BrowserError::BackendUnavailable(format!("could not start isolated Chromium ({})", error.kind())))
     }
 
-    fn spawn(binary: &Path, root: &Path) -> io::Result<(Self, tokio::fs::File, tokio::fs::File)> {
-        let profile = ProfileLease::create(root)?;
+    fn spawn(binary: &Path, root: &Path, mode: &ProfileMode, proxy: SocketAddr) -> io::Result<(Self, tokio::fs::File, tokio::fs::File)> {
+        let profile = ProfileLease::create(root, mode)?;
         let dir = profile.directory.path();
         let (browser_read, host_write) = io::pipe()?;
         let (host_read, browser_write) = io::pipe()?;
         let read = duplicate(&browser_read)?;
         let write = duplicate(&browser_write)?;
-        let mut user_dir = OsString::from("--user-data-dir=");
-        user_dir.push(dir);
         let mut command = Command::new(binary);
         command
             .env_clear()
@@ -191,32 +271,7 @@ impl ChromiumProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .arg(user_dir)
-            .args([
-                "--headless=new",
-                "--remote-debugging-pipe",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--disable-extensions",
-                "--disable-component-update",
-                "--metrics-recording-only",
-                "--disable-breakpad",
-                "--password-store=basic",
-                "--use-mock-keychain",
-                "--mute-audio",
-                "--no-service-autorun",
-                "--disable-domain-reliability",
-                // Requests allowed by the policy are fulfilled over CDP. Force unhandled
-                // requests through an unresolvable proxy, including implicit loopback bypasses.
-                "--proxy-server=http://octoii-egress.invalid:80",
-                "--proxy-bypass-list=<-loopback>",
-                "--host-resolver-rules=MAP * ~NOTFOUND",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--disable-quic",
-                "about:blank",
-            ]);
+            .args(chromium_args(dir, proxy));
         // SAFETY: Only async-signal-safe operations run after fork. Sources are distinct
         // CLOEXEC descriptors above 4, so dup2 cannot overwrite either source.
         unsafe {
@@ -228,7 +283,11 @@ impl ChromiumProcess {
             });
         }
         let child = command.spawn()?;
-        let process = Self { child, profile };
+        let process = Self {
+            child,
+            reaped: false,
+            profile,
+        };
         process.profile.record_pid(process.child.id())?;
         Ok((
             process,
@@ -236,16 +295,62 @@ impl ChromiumProcess {
             tokio::fs::File::from_std(File::from(OwnedFd::from(host_write))),
         ))
     }
+    pub(crate) async fn reap(mut self) {
+        let stop = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < stop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.reaped = true;
+                    break;
+                }
+                Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn chromium_args(dir: &Path, proxy: SocketAddr) -> Vec<OsString> {
+    let mut dir_arg = OsString::from("--user-data-dir=");
+    dir_arg.push(dir);
+    [
+        "--headless=new",
+        "--remote-debugging-pipe",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-extensions",
+        "--disable-component-update",
+        "--metrics-recording-only",
+        "--disable-breakpad",
+        "--password-store=basic",
+        "--use-mock-keychain",
+        "--mute-audio",
+        "--no-service-autorun",
+        "--disable-domain-reliability",
+        "--proxy-bypass-list=<-loopback>",
+        "--host-resolver-rules=EXCLUDE 127.0.0.1, MAP * ~NOTFOUND",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--disable-quic",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .chain([dir_arg, format!("--proxy-server=http://{proxy}").into(), "about:blank".into()])
+    .collect()
 }
 
 impl Drop for ChromiumProcess {
     fn drop(&mut self) {
         // The group leader has not been reaped, so its ID still belongs to this child.
-        if let Ok(pid) = i32::try_from(self.child.id()) {
+        if !self.reaped
+            && let Ok(pid) = i32::try_from(self.child.id())
+        {
             // SAFETY: setsid created a private process group with this ID.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
         let _ = self.child.wait();
+        let _ = self.profile.record.set_len(0);
     }
 }
 
@@ -270,7 +375,7 @@ mod tests {
     fn profile_lease_prunes_only_dead_private_profiles() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("profiles");
-        let active = ProfileLease::create(&root).unwrap();
+        let active = ProfileLease::create(&root, &ProfileMode::Ephemeral).unwrap();
         let active_path = active.directory.path().to_path_buf();
         let stale = tempfile::Builder::new().prefix("profile-").tempdir_in(&root).unwrap();
         fs::set_permissions(stale.path(), fs::Permissions::from_mode(0o700)).unwrap();

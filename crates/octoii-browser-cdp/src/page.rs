@@ -9,23 +9,51 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use octoii_browser_core::{
-    A11yNode, BrowserError, BrowserHandle, ConsoleEntry, DiagnosticsBatch, NetworkEntry, ObserveRequest, OriginPolicy, PageError, PageView,
-    Sanitizer, ScreenshotArtifact, Viewport,
+    BoxFuture, BrowserError, BrowserHandle, ConsoleEntry, DiagnosticsBatch, DownloadArtifact, NetworkEntry, ObserveRequest, OriginPolicy,
+    PageError, PageView, Sanitizer, ScreenshotArtifact, Viewport, ViewportMetrics, WaitCondition,
 };
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, watch},
-    time::timeout,
+    time::{Instant, sleep, timeout},
 };
 
-use crate::{network, pipe::Pipe, process::now_ms, string_field};
+use crate::{process::now_ms, string_field};
+use url::{Origin, Url};
+
+pub trait CdpTransport: Send + Sync {
+    fn call(&self, method: &'static str, params: Value) -> BoxFuture<'_, Result<Value, BrowserError>>;
+}
+
+#[derive(Debug, Clone)]
+pub enum PageScope {
+    Host(Arc<OriginPolicy>),
+    Leased(Origin),
+}
+
+impl PageScope {
+    /// # Errors
+    /// Rejects any URL outside this page's navigation and observation scope.
+    pub fn check_url(&self, raw: &str) -> Result<Url, BrowserError> {
+        match self {
+            Self::Host(policy) => policy.check_url(raw),
+            Self::Leased(origin) => {
+                let url = OriginPolicy::default().check_user_lent_url(raw)?;
+                if &url.origin() != origin {
+                    return Err(BrowserError::PolicyDenied("leased tab left its origin".into()));
+                }
+                Ok(url)
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
-pub(crate) struct Tab {
+pub struct CdpPage<T> {
     pub(crate) handle: BrowserHandle,
-    pub(crate) session: String,
+    pub(crate) scope: PageScope,
     pub(crate) operation: AsyncMutex<()>,
-    pipe: Arc<Pipe>,
+    transport: T,
     closed: AtomicBool,
     loaded: watch::Sender<String>,
     data: Mutex<PageData>,
@@ -34,12 +62,20 @@ pub(crate) struct Tab {
 #[derive(Debug, Default)]
 struct PageData {
     epoch: u64,
-    refs: HashMap<String, u64>,
+    refs: HashMap<String, ElementRef>,
     network: VecDeque<NetworkEntry>,
     console: VecDeque<ConsoleEntry>,
     errors: VecDeque<PageError>,
     pending_network: HashMap<String, NetworkEntry>,
     seq: u64,
+    last_network: Option<Instant>,
+    downloads: VecDeque<DownloadArtifact>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ElementRef {
+    pub(crate) backend_id: u64,
+    pub(crate) context: u64,
 }
 
 #[derive(Debug)]
@@ -47,27 +83,33 @@ pub(crate) struct Document {
     pub(crate) url: String,
     pub(crate) context: u64,
     loader: String,
-    epoch: u64,
+    pub(crate) frame_id: String,
+    pub(crate) epoch: u64,
 }
 
-impl Tab {
-    pub(crate) fn new(handle: BrowserHandle, session: String, pipe: Arc<Pipe>) -> Self {
+impl<T: CdpTransport> CdpPage<T> {
+    #[must_use]
+    pub fn new(handle: BrowserHandle, transport: T, scope: PageScope) -> Self {
         Self {
             handle,
-            session,
-            pipe,
+            scope,
+            transport,
             operation: AsyncMutex::new(()),
             closed: AtomicBool::new(false),
             loaded: watch::channel(String::new()).0,
-            data: Mutex::new(PageData::default()),
+            data: Mutex::new(PageData {
+                last_network: Some(Instant::now()),
+                ..PageData::default()
+            }),
         }
     }
 
-    pub(crate) fn closed(&self) -> bool {
+    #[must_use]
+    pub fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
 
-    pub(crate) fn mark_closed(&self) {
+    pub fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
         self.loaded.send_replace(String::new());
     }
@@ -76,10 +118,12 @@ impl Tab {
         if self.closed() {
             return Err(BrowserError::HandleNotFound);
         }
-        self.pipe.call(Some(&self.session), method, params).await
+        self.transport.call(method, params).await
     }
 
-    pub(crate) async fn initialize(&self, viewport: Viewport) -> Result<(), BrowserError> {
+    /// # Errors
+    /// Returns a protocol error if a page domain cannot be enabled.
+    pub async fn initialize(&self, viewport: Option<Viewport>) -> Result<(), BrowserError> {
         for method in [
             "Page.enable",
             "DOM.enable",
@@ -90,22 +134,24 @@ impl Tab {
             self.call(method, json!({})).await?;
         }
         self.call("Page.setLifecycleEventsEnabled", json!({"enabled":true})).await?;
-        self.call("Network.setBypassServiceWorker", json!({"bypass":true})).await?;
-        self.call("Network.setCacheDisabled", json!({"cacheDisabled":true})).await?;
-        self.call("Fetch.enable", json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}]}))
-            .await?;
-        self.resize(viewport).await
+        if let Some(viewport) = viewport {
+            self.resize(viewport).await?;
+        }
+        Ok(())
     }
 
-    pub(crate) async fn reject_request(&self, params: &Value) {
-        let _ = self
-            .call(
-                "Fetch.failRequest",
-                json!({
-                    "requestId": params["requestId"], "errorReason": "BlockedByClient",
-                }),
-            )
-            .await;
+    #[must_use]
+    pub const fn handle(&self) -> &BrowserHandle {
+        &self.handle
+    }
+
+    #[must_use]
+    pub(crate) fn latest_download(&self) -> Option<DownloadArtifact> {
+        self.data.lock().expect("page data").downloads.back().cloned()
+    }
+
+    pub(crate) fn record_download(&self, artifact: DownloadArtifact) {
+        push(&mut self.data.lock().expect("page data").downloads, artifact, 32);
     }
 
     pub(crate) async fn resize(&self, viewport: Viewport) -> Result<(), BrowserError> {
@@ -120,12 +166,15 @@ impl Tab {
         .map(|_| ())
     }
 
-    pub(crate) async fn navigate(&self, raw: &str, policy: &OriginPolicy) -> Result<(), BrowserError> {
-        let url = policy.check_url(raw)?;
-        network::resolve(policy, &url).await?;
+    pub(crate) async fn navigate(&self, raw: &str) -> Result<(), BrowserError> {
+        let url = self.scope.check_url(raw)?;
         self.invalidate_refs();
         let mut loaded = self.loaded.subscribe();
         let response = self.call("Page.navigate", json!({"url":url.as_str()})).await?;
+        if response["isDownload"] == true {
+            self.settle().await;
+            return Ok(());
+        }
         if response.get("errorText").is_some() {
             return Err(BrowserError::PolicyDenied("Chromium navigation was blocked or failed".into()));
         }
@@ -135,20 +184,23 @@ impl Tab {
                 .map_err(|_| BrowserError::Timeout)?
                 .map_err(|_| BrowserError::HandleNotFound)?;
         }
-        self.document(policy).await.map(|_| ())
+        self.document().await.map(|_| ())
     }
 
-    pub(crate) async fn document(&self, policy: &OriginPolicy) -> Result<Document, BrowserError> {
+    pub(crate) async fn document(&self) -> Result<Document, BrowserError> {
         let epoch = self.data.lock().expect("host page data").epoch;
         let tree = self.call("Page.getFrameTree", json!({})).await?;
-        let frame = &tree["frameTree"]["frame"];
+        self.frame_document(&tree["frameTree"]["frame"], epoch).await
+    }
+
+    pub(crate) async fn frame_document(&self, frame: &Value, epoch: u64) -> Result<Document, BrowserError> {
         let frame_id = string_field(frame, "id")?;
         let loader = string_field(frame, "loaderId")?.to_owned();
         let mut raw = string_field(frame, "url")?.to_owned();
         if let Some(fragment) = frame["urlFragment"].as_str() {
             raw.push_str(fragment);
         }
-        policy.check_url(&raw)?;
+        self.scope.check_url(&raw)?;
         let world = self
             .call(
                 "Page.createIsolatedWorld",
@@ -168,17 +220,18 @@ impl Tab {
             url: url.into(),
             context,
             loader,
+            frame_id: frame_id.into(),
             epoch,
         })
     }
 
-    pub(crate) async fn wait_after_navigation(&self, before: &Document, policy: &OriginPolicy) -> Result<(), BrowserError> {
+    pub(crate) async fn wait_after_navigation(&self, before: &Document) -> Result<(), BrowserError> {
         timeout(Duration::from_secs(12), async {
             loop {
                 if self.closed() {
                     return Err(BrowserError::HandleNotFound);
                 }
-                if let Ok(next) = self.document(policy).await
+                if let Ok(next) = self.document().await
                     && (next.loader != before.loader || next.url != before.url)
                 {
                     return Ok(());
@@ -209,7 +262,7 @@ impl Tab {
         data.refs.clear();
     }
 
-    pub(crate) fn node(&self, document: &Document, reference: &str) -> Result<u64, BrowserError> {
+    pub(crate) fn node(&self, document: &Document, reference: &str) -> Result<ElementRef, BrowserError> {
         let data = self.data.lock().expect("host page data");
         if data.epoch != document.epoch {
             return Err(BrowserError::StaleElementRef);
@@ -225,35 +278,32 @@ impl Tab {
         }
     }
 
-    pub(crate) async fn observe(&self, request: ObserveRequest, policy: &OriginPolicy) -> Result<PageView, BrowserError> {
+    /// # Errors
+    /// Returns an error for an ineligible document, invalid screenshot, or failed transport.
+    ///
+    /// # Panics
+    /// Panics if the internal page state lock has been poisoned.
+    pub async fn observe(&self, request: ObserveRequest) -> Result<PageView, BrowserError> {
+        let _operation = self.operation.lock().await;
+        let request = request.bounded();
         if request.include_a11y {
             self.invalidate_refs();
         }
-        let document = self.document(policy).await?;
-        let snapshot = self
-            .evaluate(
-                document.context,
-                &format!(
-                    "({{title:document.title,text:{} }})",
-                    if request.include_text {
-                        "(document.body?.innerText ?? '').slice(0,256001)"
-                    } else {
-                        "null"
-                    },
-                ),
-            )
-            .await?;
+        let document = self.document().await?;
+        let expression = format!("({})({})", crate::snapshot::OBSERVE_PAGE, request.include_text);
+        let snapshot = self.evaluate(document.context, &expression).await?;
         let (text, text_truncated) = snapshot["text"].as_str().map_or((None, false), |text| {
             let (text, truncated) = Sanitizer::sanitize_text(text, request.max_text_bytes);
             (Some(text), truncated)
         });
-        let nodes = if request.include_a11y {
-            self.call("Accessibility.getFullAXTree", json!({})).await?
-        } else {
-            Value::Null
-        };
+        let crate::snapshot::Snapshot {
+            a11y,
+            refs,
+            truncated: a11y_truncated,
+            marks,
+        } = self.accessibility(&document, request).await?;
         let screenshot = if request.include_screenshot {
-            Some(self.screenshot(request.max_screenshot_bytes).await?)
+            Some(self.screenshot(&document, request.max_screenshot_bytes, &marks).await?)
         } else {
             None
         };
@@ -261,32 +311,39 @@ impl Tab {
         if data.epoch != document.epoch {
             return Err(BrowserError::StaleElementRef);
         }
-        let (a11y, a11y_truncated) = nodes["nodes"]
-            .as_array()
-            .map_or((Vec::new(), false), |nodes| build_tree(&mut data, nodes, request.max_a11y_nodes));
+        if request.include_a11y {
+            data.refs = refs;
+        }
         let cursor = request.diag_cursor.unwrap_or_default();
         Ok(PageView {
             handle: self.handle.clone(),
             url: Sanitizer::sanitize_url(&document.url),
             title: short(&snapshot["title"]),
             epoch: data.epoch,
-            viewport: octoii_browser_core::ViewportMetrics::default(),
+            viewport: serde_json::from_value::<ViewportMetrics>(snapshot["viewport"].clone()).map_err(|_| bad_response())?,
             text,
             text_truncated,
             a11y,
             a11y_truncated,
             screenshot,
-            downloads: Vec::new(),
+            downloads: data.downloads.drain(..).collect(),
             diagnostics: data.diagnostics(cursor),
             next_diag_cursor: data.seq,
             handoff: None,
         })
     }
 
-    async fn screenshot(&self, max: usize) -> Result<ScreenshotArtifact, BrowserError> {
+    async fn screenshot(&self, document: &Document, max: usize, marks: &Value) -> Result<ScreenshotArtifact, BrowserError> {
+        self.evaluate(document.context, &format!("({})({marks})", crate::snapshot::OVERLAY))
+            .await?;
         let result = self
             .call("Page.captureScreenshot", json!({"format":"png","captureBeyondViewport":false}))
-            .await?;
+            .await;
+        let cleared = self
+            .evaluate(document.context, "globalThis.octoiiScreenshotOverlay?.remove()")
+            .await;
+        let result = result?;
+        cleared?;
         let encoded = string_field(&result, "data")?;
         if encoded.len() > max.div_ceil(3) * 4 {
             return Err(BrowserError::PayloadTooLarge);
@@ -295,7 +352,65 @@ impl Tab {
         ScreenshotArtifact::from_png(png_bytes, max)
     }
 
-    pub(crate) fn event(&self, method: &str, params: &Value) {
+    pub(crate) async fn wait(&self, condition: WaitCondition, timeout_ms: Option<u64>) -> Result<(), BrowserError> {
+        timeout(Duration::from_millis(timeout_ms.unwrap_or(10_000)), async {
+            loop {
+                if self.closed() {
+                    return Err(BrowserError::HandleNotFound);
+                }
+                if self.satisfies(&condition).await? {
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .map_err(|_| BrowserError::Timeout)?
+    }
+
+    async fn satisfies(&self, condition: &WaitCondition) -> Result<bool, BrowserError> {
+        if let WaitCondition::NetworkIdle { quiet_ms } = condition {
+            return Ok(self.network_quiet(Duration::from_millis(*quiet_ms)));
+        }
+        let document = match self.document().await {
+            Ok(document) => document,
+            Err(BrowserError::StaleElementRef) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        match condition {
+            WaitCondition::Load => Ok(self.evaluate(document.context, "document.readyState").await? == "complete"),
+            WaitCondition::UrlContains { substring } => Ok(Sanitizer::sanitize_url(&document.url).contains(substring)),
+            WaitCondition::Text { text } => {
+                let expression = format!("(document.body?.innerText ?? '').includes({})", json!(text));
+                Ok(self.evaluate(document.context, &expression).await? == true)
+            }
+            WaitCondition::NetworkIdle { .. } => unreachable!("network wait is independent of the document"),
+        }
+    }
+
+    fn network_quiet(&self, quiet: Duration) -> bool {
+        let data = self.data.lock().expect("page data");
+        data.pending_network.is_empty() && data.last_network.is_none_or(|last| last.elapsed() >= quiet)
+    }
+
+    pub(crate) async fn settle(&self) {
+        let started = Instant::now();
+        let _ = timeout(Duration::from_millis(250), async {
+            loop {
+                sleep(Duration::from_millis(40)).await;
+                if started.elapsed() >= Duration::from_millis(80) && self.network_quiet(Duration::from_millis(80)) {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Process a CDP event from the page transport.
+    ///
+    /// # Panics
+    /// Panics if the internal page state lock has been poisoned.
+    pub fn event(&self, method: &str, params: &Value) {
         match method {
             "Page.frameNavigated" | "Page.navigatedWithinDocument" | "Runtime.executionContextsCleared" => self.invalidate_refs(),
             "Page.lifecycleEvent" if params["name"] == "load" => {
@@ -324,56 +439,6 @@ fn short(value: &Value) -> String {
     Sanitizer::sanitize_text(value.as_str().unwrap_or_default(), 2_048).0
 }
 
-fn build_tree(data: &mut PageData, nodes: &[Value], max: usize) -> (Vec<A11yNode>, bool) {
-    let mut parent_by_id = HashMap::new();
-    let mut indices = HashMap::new();
-    let mut tree = Vec::new();
-    for (index, node) in nodes.iter().filter(|node| node["ignored"] != true).enumerate() {
-        if index == max {
-            return (tree, true);
-        }
-        let node_id = node["nodeId"].as_str().unwrap_or_default();
-        let parent_index = parent_by_id.get(node_id).and_then(|id| indices.get(id)).copied();
-        indices.insert(node_id, index);
-        for child in node["childIds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            parent_by_id.insert(child, node_id);
-        }
-        let role = short(&node["role"]["value"]);
-        let ref_id = format!("e{}-{}", data.epoch, index + 1);
-        if let Some(id) = node["backendDOMNodeId"].as_u64() {
-            data.refs.insert(ref_id.clone(), id);
-        }
-        let property = |name: &str| {
-            node["properties"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|prop| prop["name"] == name && prop["value"]["value"] == true)
-        };
-        let disabled = property("disabled");
-        let value = if matches!(role.as_str(), "textbox" | "searchbox" | "combobox") {
-            None
-        } else {
-            node["value"]["value"].as_str().map(|text| Sanitizer::sanitize_text(text, 2_048).0)
-        };
-        tree.push(A11yNode {
-            ref_id,
-            role,
-            name: short(&node["name"]["value"]),
-            value,
-            description: node["description"]["value"]
-                .as_str()
-                .map(|text| Sanitizer::sanitize_text(text, 2_048).0),
-            focused: property("focused"),
-            disabled,
-            interactive: !disabled && property("focusable"),
-            in_viewport: false,
-            parent_index,
-        });
-    }
-    (tree, false)
-}
-
 impl PageData {
     fn diagnostics(&self, cursor: u64) -> DiagnosticsBatch {
         DiagnosticsBatch {
@@ -384,6 +449,9 @@ impl PageData {
     }
 
     fn diagnostic_event(&mut self, method: &str, params: &Value) {
+        if method.starts_with("Network.") {
+            self.last_network = Some(Instant::now());
+        }
         match method {
             "Network.requestWillBeSent" => self.network_started(params),
             "Network.responseReceived" | "Network.loadingFailed" => self.network_finished(method, params),

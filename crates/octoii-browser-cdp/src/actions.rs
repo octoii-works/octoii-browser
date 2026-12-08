@@ -1,42 +1,41 @@
-use octoii_browser_core::{ActionResult, BrowserAction, BrowserError, KeyModifier, MouseButton, OriginPolicy, Sanitizer};
+use octoii_browser_core::{ActionResult, BrowserAction, BrowserError, KeyModifier, MouseButton, Sanitizer};
 use serde_json::{Value, json};
 
-use crate::{
-    network,
-    page::{Document, Tab, runtime_result},
-};
+use crate::page::{CdpPage, CdpTransport, Document, ElementRef, runtime_result};
 
-const REQUIRES_HUMAN: &str = r#"
-    function(element) {
-        const inputs = 'input[type="password"],[autocomplete~="one-time-code"],[autocomplete~="current-password"],[autocomplete~="new-password"],[autocomplete~="cc-number"],[autocomplete~="cc-csc"],[autocomplete~="cc-exp"]';
-        return !!element && (element.matches(inputs) || !!element.closest('form')?.querySelector(inputs) ||
-            !!element.closest('[data-sitekey]'));
-    }
-"#;
+use crate::snapshot::HANDOFF_REASON;
 
-impl Tab {
-    pub(crate) async fn act(&self, action: BrowserAction, policy: &OriginPolicy) -> Result<ActionResult, BrowserError> {
+impl<T: CdpTransport> CdpPage<T> {
+    /// # Errors
+    /// Returns an error for an invalid action, stale reference, or failed browser call.
+    pub async fn act(&self, action: BrowserAction) -> Result<ActionResult, BrowserError> {
+        let _operation = self.operation.lock().await;
+        action.validate()?;
         match action {
-            BrowserAction::Navigate { url } => self.navigate(&url, policy).await?,
-            BrowserAction::Back => self.history(-1, policy).await?,
-            BrowserAction::Forward => self.history(1, policy).await?,
+            BrowserAction::Navigate { url } => self.navigate(&url).await?,
+            BrowserAction::Back => self.history(-1).await?,
+            BrowserAction::Forward => self.history(1).await?,
             BrowserAction::Reload { ignore_cache } => {
-                let before = self.document(policy).await?;
+                let before = self.document().await?;
                 self.invalidate_refs();
                 self.call("Page.reload", json!({"ignoreCache":ignore_cache})).await?;
-                self.wait_after_navigation(&before, policy).await?;
+                self.wait_after_navigation(&before).await?;
             }
             BrowserAction::Resize { viewport } => self.resize(viewport).await?,
             BrowserAction::Dialog { accept, prompt_text } => {
                 self.call("Page.handleJavaScriptDialog", json!({"accept":accept,"promptText":prompt_text}))
                     .await?;
             }
-            BrowserAction::Wait { .. } => {
-                return Err(BrowserError::BackendUnavailable("wait requires the shared CDP engine".into()));
-            }
+            BrowserAction::Wait { condition, timeout_ms } => self.wait(condition, timeout_ms).await?,
             action => {
-                let document = self.document(policy).await?;
-                return self.interact(action, &document).await;
+                let should_settle = matches!(&action, BrowserAction::Click { .. } | BrowserAction::Type { submit: true, .. })
+                    || matches!(&action, BrowserAction::Press { key, .. } if key == "Enter");
+                let document = self.document().await?;
+                let result = self.interact(action, &document).await?;
+                if should_settle {
+                    self.settle().await;
+                }
+                return Ok(result);
             }
         }
         Ok(ActionResult::default())
@@ -58,10 +57,10 @@ impl Tab {
                 submit,
             } => {
                 let node = self.node(document, &ref_id)?;
-                self.guard_input(document, node).await?;
-                self.call("DOM.focus", json!({"backendNodeId":node})).await?;
+                self.guard_input(node).await?;
+                self.call("DOM.focus", json!({"backendNodeId":node.backend_id})).await?;
                 if clear_first {
-                    self.element_function(document, node,
+                    self.element_function(node,
                         "function(){ if (typeof this.select === 'function') { this.select(); } else if (this.isContentEditable) { getSelection().selectAllChildren(this); } else { throw new Error(); } }",
                         vec![],
                     ).await?;
@@ -75,8 +74,8 @@ impl Tab {
                 }
             }
             BrowserAction::Press { key, modifiers } => {
-                let focused = format!("({REQUIRES_HUMAN})(document.activeElement)");
-                require_human(self.evaluate(document.context, &focused).await?.as_bool())?;
+                let focused = format!("({HANDOFF_REASON})(document.activeElement)");
+                require_human(&self.evaluate(document.context, &focused).await?)?;
                 let modifiers = modifiers
                     .iter()
                     .map(|key| match key {
@@ -90,7 +89,7 @@ impl Tab {
             }
             BrowserAction::Select { ref_id, values } => {
                 let node = self.node(document, &ref_id)?;
-                self.element_function(document, node,
+                self.element_function(node,
                     "function(values){if (!(this instanceof HTMLSelectElement)) throw new Error(); if (!values.every(value => Array.from(this.options).some(option => option.value === value && !option.disabled))) throw new Error(); this.selectedIndex = -1; for (const option of this.options) option.selected = values.includes(option.value); this.dispatchEvent(new Event('input',{bubbles:true})); this.dispatchEvent(new Event('change',{bubbles:true}));}",
                     vec![json!(values)],
                 ).await?;
@@ -103,23 +102,21 @@ impl Tab {
             BrowserAction::Scroll { delta_x, delta_y, ref_id } => {
                 if let Some(reference) = ref_id {
                     let node = self.node(document, &reference)?;
-                    self.element_function(
-                        document,
-                        node,
-                        "function(x,y){this.scrollBy(x,y);}",
-                        vec![json!(delta_x), json!(delta_y)],
-                    )
-                    .await?;
+                    self.element_function(node, "function(x,y){this.scrollBy(x,y);}", vec![json!(delta_x), json!(delta_y)])
+                        .await?;
                 } else {
                     self.evaluate(document.context, &format!("scrollBy({delta_x},{delta_y})")).await?;
                 }
             }
             BrowserAction::Upload { ref_id, paths } => {
                 let node = self.node(document, &ref_id)?;
-                self.call("DOM.setFileInputFiles", json!({"backendNodeId":node,"files":paths}))
+                self.call("DOM.setFileInputFiles", json!({"backendNodeId":node.backend_id,"files":paths}))
                     .await?;
             }
             BrowserAction::Eval { script, .. } => {
+                if matches!(self.scope, crate::PageScope::Leased(_)) {
+                    return Err(BrowserError::PolicyDenied("page Eval requires an isolated Host tab".into()));
+                }
                 let mut value = self.evaluate(document.context, &script).await?;
                 sanitize_value(&mut value);
                 return Ok(ActionResult {
@@ -132,23 +129,22 @@ impl Tab {
         Ok(ActionResult::default())
     }
 
-    async fn history(&self, offset: i64, policy: &OriginPolicy) -> Result<(), BrowserError> {
-        let before = self.document(policy).await?;
+    async fn history(&self, offset: i64) -> Result<(), BrowserError> {
+        let before = self.document().await?;
         let history = self.call("Page.getNavigationHistory", json!({})).await?;
         let index = history["currentIndex"].as_i64().ok_or_else(bad_history)?;
         let index = usize::try_from(index + offset).map_err(|_| bad_history())?;
         let entry = history["entries"].get(index).ok_or_else(bad_history)?;
         let raw = entry["url"].as_str().ok_or_else(bad_history)?;
-        let url = policy.check_url(raw)?;
-        network::resolve(policy, &url).await?;
+        self.scope.check_url(raw)?;
         self.invalidate_refs();
         self.call("Page.navigateToHistoryEntry", json!({"entryId":entry["id"]})).await?;
-        self.wait_after_navigation(&before, policy).await
+        self.wait_after_navigation(&before).await
     }
 
     async fn click(&self, document: &Document, reference: &str, button: MouseButton, count: u8) -> Result<(), BrowserError> {
         let node = self.node(document, reference)?;
-        self.guard_input(document, node).await?;
+        self.guard_input(node).await?;
         let (x, y) = self.point(document, reference).await?;
         let button = match button {
             MouseButton::Left => "left",
@@ -171,41 +167,93 @@ impl Tab {
 
     async fn point(&self, document: &Document, reference: &str) -> Result<(f64, f64), BrowserError> {
         let node = self.node(document, reference)?;
-        let value = self.element_function(document, node,
-            "function(){if(!this.isConnected) throw new Error(); this.scrollIntoView({block:'center',inline:'center'}); const r=this.getBoundingClientRect(); return [r.left+r.width/2,r.top+r.height/2];}",
-            vec![],
-        ).await?;
-        value[0].as_f64().zip(value[1].as_f64()).ok_or(BrowserError::StaleElementRef)
+        self.call("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": node.backend_id}))
+            .await
+            .map_err(|_| BrowserError::ElementObscured(reference.into()))?;
+        let geometry = self.element_function(node, crate::snapshot::ELEMENT_GEOMETRY, vec![]).await?;
+        let (x, y) = geometry["x"]
+            .as_f64()
+            .zip(geometry["y"].as_f64())
+            .filter(|_| geometry["visible"] == true)
+            .ok_or_else(|| BrowserError::ElementObscured(reference.into()))?;
+        let hit = self
+            .call("DOM.getNodeForLocation", json!({"x": geometry["x"], "y": geometry["y"]}))
+            .await?;
+        let hit_id = hit["backendNodeId"]
+            .as_u64()
+            .ok_or_else(|| BrowserError::ElementObscured(reference.into()))?;
+        if hit_id != node.backend_id
+            && !self
+                .contains(
+                    node,
+                    ElementRef {
+                        backend_id: hit_id,
+                        ..node
+                    },
+                )
+                .await?
+        {
+            return Err(BrowserError::ElementObscured(reference.into()));
+        }
+        Ok((x, y))
     }
 
-    async fn guard_input(&self, document: &Document, node: u64) -> Result<(), BrowserError> {
-        let function = format!("function(){{return ({REQUIRES_HUMAN})(this);}}");
-        require_human(self.element_function(document, node, &function, vec![]).await?.as_bool())
+    async fn contains(&self, node: ElementRef, hit: ElementRef) -> Result<bool, BrowserError> {
+        let object = self.resolve_node(hit).await?;
+        let result = self
+            .call_on_element(
+                node,
+                "function(hit){while(hit){if(this===hit || this.contains(hit))return true;hit=hit.getRootNode()?.host;}return false;}",
+                vec![json!({"objectId": object})],
+            )
+            .await;
+        self.release_object(&object).await;
+        Ok(result? == true)
     }
 
-    async fn element_function(&self, document: &Document, node: u64, function: &str, params: Vec<Value>) -> Result<Value, BrowserError> {
+    async fn guard_input(&self, node: ElementRef) -> Result<(), BrowserError> {
+        let function = format!("function(){{return ({HANDOFF_REASON})(this);}}");
+        require_human(&self.element_function(node, &function, vec![]).await?)
+    }
+
+    pub(crate) async fn element_function(&self, node: ElementRef, function: &str, params: Vec<Value>) -> Result<Value, BrowserError> {
+        let arguments = params.into_iter().map(|value| json!({"value":value})).collect();
+        self.call_on_element(node, function, arguments).await
+    }
+
+    async fn resolve_node(&self, node: ElementRef) -> Result<String, BrowserError> {
         let result = self
             .call(
                 "DOM.resolveNode",
                 json!({
-                    "backendNodeId":node, "executionContextId":document.context, "objectGroup":"octoii-action",
+                    "backendNodeId":node.backend_id, "executionContextId":node.context, "objectGroup":"octoii-action",
                 }),
             )
             .await
             .map_err(|_| BrowserError::StaleElementRef)?;
-        let id = result["object"]["objectId"].as_str().ok_or(BrowserError::StaleElementRef)?;
-        let arguments: Vec<_> = params.into_iter().map(|value| json!({"value":value})).collect();
+        result["object"]["objectId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(BrowserError::StaleElementRef)
+    }
+
+    async fn call_on_element(&self, node: ElementRef, function: &str, arguments: Vec<Value>) -> Result<Value, BrowserError> {
+        let object = self.resolve_node(node).await?;
         let outcome = self
             .call(
                 "Runtime.callFunctionOn",
                 json!({
-                    "objectId":id, "functionDeclaration":function, "arguments":arguments, "returnByValue":true,
+                    "objectId":object,"functionDeclaration":function,"arguments":arguments,"returnByValue":true,
                 }),
             )
             .await
             .and_then(runtime_result);
-        let _ = self.call("Runtime.releaseObject", json!({"objectId":id})).await;
+        self.release_object(&object).await;
         outcome
+    }
+
+    async fn release_object(&self, object: &str) {
+        let _ = self.call("Runtime.releaseObject", json!({"objectId":object})).await;
     }
 
     async fn key(&self, key: &str, modifiers: u8) -> Result<(), BrowserError> {
@@ -252,13 +300,13 @@ impl Tab {
     }
 }
 
-fn require_human(value: Option<bool>) -> Result<(), BrowserError> {
-    if value == Some(false) {
-        Ok(())
-    } else {
-        Err(BrowserError::PolicyDenied(
-            "credentials, verification and payment require human input".into(),
-        ))
+fn require_human(value: &Value) -> Result<(), BrowserError> {
+    match value.as_str() {
+        Some("login") => Err(BrowserError::HandoffRequired(octoii_browser_core::HandoffReason::Login)),
+        Some("two_factor") => Err(BrowserError::HandoffRequired(octoii_browser_core::HandoffReason::TwoFactor)),
+        Some("payment") => Err(BrowserError::HandoffRequired(octoii_browser_core::HandoffReason::Payment)),
+        Some("captcha") => Err(BrowserError::HandoffRequired(octoii_browser_core::HandoffReason::Captcha)),
+        _ => Ok(()),
     }
 }
 
