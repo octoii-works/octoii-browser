@@ -9,8 +9,9 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use octoii_browser_core::{
-    BoxFuture, BrowserError, BrowserHandle, ConsoleEntry, DiagnosticsBatch, DownloadArtifact, NetworkEntry, ObserveRequest, OriginPolicy,
-    PageError, PageView, Sanitizer, ScreenshotArtifact, Viewport, ViewportMetrics, WaitCondition,
+    BoxFuture, BrowserError, BrowserHandle, ConsoleEntry, DiagnosticsBatch, DownloadArtifact, NetworkEntry, ObserveRequest, ObserveView,
+    OriginPolicy, PageError, PageView, Sanitizer, ScreenshotArtifact, ScreenshotFormat, ScreenshotRequest, Viewport, ViewportMetrics,
+    WaitCondition,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -309,25 +310,31 @@ impl<T: CdpTransport> CdpPage<T> {
     /// Panics if the internal page state lock has been poisoned.
     pub async fn observe(&self, request: ObserveRequest) -> Result<PageView, BrowserError> {
         let _operation = self.operation.lock().await;
+        request.validate()?;
         let request = request.bounded();
-        if request.include_a11y {
+        if request.view.has_tree() {
             self.invalidate_refs();
         }
         let document = self.document().await?;
-        let expression = format!("({})({})", crate::snapshot::OBSERVE_PAGE, request.include_text);
-        let snapshot = self.evaluate(document.context, &expression).await?;
-        let (text, text_truncated) = snapshot["text"].as_str().map_or((None, false), |text| {
-            let (text, truncated) = Sanitizer::sanitize_text(text, request.max_text_bytes);
-            (Some(text), truncated)
-        });
-        let crate::snapshot::Snapshot {
-            a11y,
-            refs,
-            truncated: a11y_truncated,
-            marks,
-        } = self.accessibility(&document, request).await?;
-        let screenshot = if request.include_screenshot {
-            Some(self.screenshot(&document, request.max_screenshot_bytes, &marks).await?)
+        let expression = format!("({})({})", crate::snapshot::OBSERVE_PAGE, json!(request.root_selector));
+        let page = self.evaluate(document.context, &expression).await?;
+        if page["missing"] == true {
+            let selector = request.root_selector.as_deref().unwrap_or_default();
+            return Err(BrowserError::SelectorNotFound(Sanitizer::sanitize_text(selector, 512).0));
+        }
+        let (content, content_truncated, refs, marks) = match request.view {
+            ObserveView::Viewport | ObserveView::FullPage => {
+                let tree = self.accessibility(&document, &request).await?;
+                (Some(tree.content), tree.truncated, Some(tree.refs), tree.marks)
+            }
+            ObserveView::Markdown | ObserveView::Html => {
+                let (content, truncated) = self.extract_content(&document, &request).await?;
+                (Some(content), truncated, None, json!([]))
+            }
+            ObserveView::Minimal => (None, false, None, json!([])),
+        };
+        let screenshot = if let Some(shot) = request.screenshot {
+            Some(self.screenshot(&document, shot, &marks).await?)
         } else {
             None
         };
@@ -335,20 +342,20 @@ impl<T: CdpTransport> CdpPage<T> {
         if data.epoch != document.epoch {
             return Err(BrowserError::StaleElementRef);
         }
-        if request.include_a11y {
+        if let Some(refs) = refs {
             data.refs = refs;
         }
         let cursor = request.diag_cursor.unwrap_or_default();
         Ok(PageView {
             handle: self.handle.clone(),
             url: Sanitizer::sanitize_url(&document.url),
-            title: short(&snapshot["title"]),
+            title: short(&page["title"]),
             epoch: data.epoch,
-            viewport: serde_json::from_value::<ViewportMetrics>(snapshot["viewport"].clone()).map_err(|_| bad_response())?,
-            text,
-            text_truncated,
-            a11y,
-            a11y_truncated,
+            viewport: serde_json::from_value::<ViewportMetrics>(page["viewport"].clone()).map_err(|_| bad_response())?,
+            view: request.view,
+            content,
+            content_truncated,
+            diagnostics_truncated: false,
             screenshot,
             downloads: data.downloads.drain(..).collect(),
             diagnostics: data.diagnostics(cursor),
@@ -357,23 +364,63 @@ impl<T: CdpTransport> CdpPage<T> {
         })
     }
 
-    async fn screenshot(&self, document: &Document, max: usize, marks: &Value) -> Result<ScreenshotArtifact, BrowserError> {
+    async fn extract_content(&self, document: &Document, request: &ObserveRequest) -> Result<(String, bool), BrowserError> {
+        let expression = format!(
+            "({})({},{},{})",
+            include_str!("content.js"),
+            json!(request.view),
+            request.max_content_bytes,
+            request.root_selector.is_some()
+        );
+        let data = self.evaluate(document.context, &expression).await?;
+        let source = string_field(&data, "content")?;
+        let mut parts = source.split("@@OCTOII_URL_");
+        let mut body = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            if let Some((index, tail)) = part.split_once("@@")
+                && let Ok(index) = index.parse::<usize>()
+            {
+                if let Some(link) = data["links"][index].as_str() {
+                    let url = Sanitizer::sanitize_url(link);
+                    if request.view == ObserveView::Html {
+                        body.push_str(
+                            &url.replace('&', "&amp;")
+                                .replace('"', "&quot;")
+                                .replace('<', "&lt;")
+                                .replace('>', "&gt;"),
+                        );
+                    } else {
+                        body.push_str(&url.replace('(', "%28").replace(')', "%29"));
+                    }
+                }
+                body.push_str(tail);
+            } else {
+                body.push_str(part);
+            }
+        }
+        let (body, truncated) = Sanitizer::sanitize_text(&body, request.max_content_bytes);
+        Ok((body, truncated || data["truncated"] == true))
+    }
+
+    async fn screenshot(&self, document: &Document, request: ScreenshotRequest, marks: &Value) -> Result<ScreenshotArtifact, BrowserError> {
         self.evaluate(document.context, &format!("({})({marks})", crate::snapshot::OVERLAY))
             .await?;
-        let result = self
-            .call("Page.captureScreenshot", json!({"format":"png","captureBeyondViewport":false}))
-            .await;
+        let config = match request.format {
+            ScreenshotFormat::Png => json!({"format":"png","captureBeyondViewport":false}),
+            ScreenshotFormat::Jpeg { quality } => json!({"format":"jpeg","quality":quality,"captureBeyondViewport":false}),
+        };
+        let result = self.call("Page.captureScreenshot", config).await;
         let cleared = self
             .evaluate(document.context, "globalThis.octoiiScreenshotOverlay?.remove()")
             .await;
         let result = result?;
         cleared?;
         let encoded = string_field(&result, "data")?;
-        if encoded.len() > max.div_ceil(3) * 4 {
+        if encoded.len() > request.max_bytes.div_ceil(3) * 4 {
             return Err(BrowserError::PayloadTooLarge);
         }
-        let png_bytes = STANDARD.decode(encoded).map_err(|_| bad_response())?;
-        ScreenshotArtifact::from_png(png_bytes, max)
+        let bytes = STANDARD.decode(encoded).map_err(|_| bad_response())?;
+        ScreenshotArtifact::decode(request.format, bytes, request.max_bytes)
     }
 
     pub(crate) async fn wait(&self, condition: WaitCondition, timeout_ms: Option<u64>) -> Result<(), BrowserError> {

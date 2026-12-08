@@ -12,7 +12,8 @@ use octoii_browser_bridge::{
 use octoii_browser_cdp::UploadPolicy;
 use octoii_browser_core::{
     BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, CdpMethodPolicy, HandoffReason, HandoffRequest,
-    HandoffResolution, HandoffState, MouseButton, ObserveRequest, OpenRequest, OriginPolicy, Viewport, WaitCondition, eval_digest,
+    HandoffResolution, HandoffState, MouseButton, ObserveRequest, ObserveView, OpenRequest, OriginPolicy, ScreenshotFormat,
+    ScreenshotRequest, Viewport, WaitCondition, eval_digest,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -54,7 +55,7 @@ async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
     })
     .await
     .unwrap();
-    assert_eq!(agent.list().await.unwrap(), Vec::new());
+    assert_eq!(agent.list(None).await.unwrap(), Vec::new());
     reject_raw_cdp(&socket).await;
     grants.grant(INTRANET, Duration::from_secs(3)).unwrap();
     exercise_origin_approvals(&agent, &mut notifications).await;
@@ -64,11 +65,12 @@ async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
         viewport: None,
         label: None,
         idle_ttl_secs: Some(1),
+        owner_session: None,
     };
     assert!(agent.open(request.clone()).await.is_err());
     grants.grant(REMOTE, Duration::from_secs(3)).unwrap();
     let owned = agent.open(request).await.unwrap();
-    assert_eq!(agent.list().await.unwrap(), vec![owned]);
+    assert_eq!(agent.list(None).await.unwrap(), vec![owned]);
     assert_eq!(timeout(Duration::from_secs(3), notifications.recv()).await.unwrap(), Some(41));
 
     let forged = BrowserHandle {
@@ -76,6 +78,7 @@ async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
         target_id: "9".into(),
         location: BrowserLocation::UserBrowser,
         created_at_ms: 0,
+        owner_session: None,
     };
     assert!(matches!(
         agent.act(&forged, BrowserAction::Back).await,
@@ -89,7 +92,7 @@ async fn native_endpoint_enforces_tab_cdp_handoff_and_socket_permissions() {
     let lent = wait_for_lease(&agent, 9).await;
     events.send(FixtureEvent::Cross).await.unwrap();
     timeout(Duration::from_secs(2), async {
-        while agent.list().await.unwrap().contains(&lent) {
+        while agent.list(None).await.unwrap().contains(&lent) {
             sleep(Duration::from_millis(10)).await;
         }
     })
@@ -131,6 +134,7 @@ async fn site_approval_cannot_override_an_explicit_admin_policy() {
             viewport: None,
             label: None,
             idle_ttl_secs: None,
+            owner_session: None,
         };
         assert!(matches!(agent.open(request).await, Err(BrowserError::PolicyDenied(_))), "{url}");
     }
@@ -145,6 +149,7 @@ async fn exercise_origin_approvals(agent: &BridgeClient, notices: &mut mpsc::Rec
         viewport: None,
         label: None,
         idle_ttl_secs: None,
+        owner_session: None,
     };
     for url in [LOOPBACK, INTRANET] {
         let tab = agent.open(request(url)).await.unwrap();
@@ -189,7 +194,7 @@ async fn wait_for_lease(agent: &BridgeClient, id: i64) -> BrowserHandle {
     timeout(Duration::from_secs(3), async {
         loop {
             if let Some(handle) = agent
-                .list()
+                .list(None)
                 .await
                 .unwrap()
                 .into_iter()
@@ -211,7 +216,10 @@ async fn exercise_cdp(agent: &BridgeClient, lent: &BrowserHandle, events: &mpsc:
         .observe(
             lent,
             ObserveRequest {
-                include_screenshot: true,
+                screenshot: Some(ScreenshotRequest {
+                    format: ScreenshotFormat::Png,
+                    ..ScreenshotRequest::default()
+                }),
                 ..ObserveRequest::default()
             },
         )
@@ -219,7 +227,8 @@ async fn exercise_cdp(agent: &BridgeClient, lent: &BrowserHandle, events: &mpsc:
         .unwrap();
     assert_eq!(view.screenshot.unwrap().width, 1);
     assert_eq!(view.viewport.width, 640);
-    assert_eq!(view.a11y[0].value.as_deref(), Some("ordinary"));
+    let content = view.content.as_deref().unwrap();
+    assert!(content.contains("value=\"ordinary\""));
     assert_eq!(view.diagnostics.console[0].text, "[REDACTED]");
     assert!(!serde_json::to_string(&view.diagnostics).unwrap().contains("hidden"));
     assert!(
@@ -228,7 +237,7 @@ async fn exercise_cdp(agent: &BridgeClient, lent: &BrowserHandle, events: &mpsc:
                 lent,
                 ObserveRequest {
                     diag_cursor: Some(view.next_diag_cursor),
-                    include_a11y: false,
+                    view: ObserveView::Minimal,
                     ..ObserveRequest::default()
                 }
             )
@@ -238,7 +247,8 @@ async fn exercise_cdp(agent: &BridgeClient, lent: &BrowserHandle, events: &mpsc:
             .console
             .is_empty()
     );
-    let actions = element_actions(view.a11y[0].ref_id.clone(), file.display().to_string());
+    let reference = content.trim_start().strip_prefix('[').unwrap().split_once(']').unwrap().0;
+    let actions = element_actions(reference.into(), file.display().to_string());
     for action in actions {
         agent.act(lent, action).await.unwrap();
     }
@@ -347,7 +357,7 @@ async fn exercise_handoff(
         agent.act(lent, BrowserAction::Back).await,
         Err(BrowserError::HandoffPending)
     ));
-    assert!(agent.observe(lent, ObserveRequest::default()).await.unwrap().text.is_none());
+    assert!(agent.observe(lent, ObserveRequest::default()).await.unwrap().content.is_none());
     events.send(FixtureEvent::Continue(first.clone())).await.unwrap();
     assert!(matches!(
         agent.wait_handoff(lent, &first).await.unwrap(),
@@ -361,7 +371,7 @@ async fn exercise_handoff(
         agent.wait_handoff(lent, &second).await.unwrap(),
         HandoffState::Reclaimed { .. }
     ));
-    assert_eq!(agent.list().await.unwrap(), Vec::new());
+    assert_eq!(agent.list(None).await.unwrap(), Vec::new());
 }
 
 enum FixtureEvent {

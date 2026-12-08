@@ -119,7 +119,7 @@ impl BrowserBackend for BridgeClient {
         Box::pin(self.request(BridgeMethod::Close, HandleParams { handle: handle.clone() }))
     }
 
-    fn list(&self) -> BoxFuture<'_, Result<Vec<BrowserHandle>, BrowserError>> {
-        Box::pin(self.request(BridgeMethod::List, json!({})))
+    fn list<'a>(&'a self, owner_session: Option<&'a str>) -> BoxFuture<'a, Result<Vec<BrowserHandle>, BrowserError>> {
+        Box::pin(self.request(BridgeMethod::List, json!({"owner_session":owner_session})))
     }
 }

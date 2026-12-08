@@ -2,7 +2,8 @@ use std::{os::unix::fs::PermissionsExt, time::Duration};
 
 use octoii_browser_cdp::{HostBackend, HostOptions, discover_chromium};
 use octoii_browser_core::{
-    BrowserAction, BrowserBackend, BrowserError, BrowserLocation, MouseButton, ObserveRequest, OpenRequest, OriginPolicy, eval_digest,
+    BrowserAction, BrowserBackend, BrowserError, BrowserLocation, MouseButton, ObserveRequest, OpenRequest, OriginPolicy,
+    ScreenshotRequest, eval_digest,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -38,6 +39,7 @@ async fn real_chromium_round_trip() {
         viewport: None,
         label: None,
         idle_ttl_secs: None,
+        owner_session: None,
     };
     assert!(host.open(open("file:///etc/hosts".into())).await.is_err());
     assert!(host.open(open(denied_url)).await.is_err());
@@ -46,28 +48,25 @@ async fn real_chromium_round_trip() {
         .observe(
             &tab,
             ObserveRequest {
-                include_screenshot: true,
+                screenshot: Some(ScreenshotRequest::default()),
                 ..ObserveRequest::default()
             },
         )
         .await
         .unwrap();
     assert_eq!(view.title, "Fixture");
-    assert!(view.text.unwrap().contains("Activate"));
+    assert!(view.content.as_deref().unwrap().contains("Activate"));
     assert!(!view.url.contains("secret"));
     assert!(view.diagnostics.console.iter().any(|entry| entry.text == "[REDACTED]"));
     assert_eq!(view.screenshot.as_ref().unwrap().width, 1280);
     assert_eq!(view.screenshot.as_ref().unwrap().height, 800);
-    let password = view
-        .a11y
-        .iter()
-        .find(|node| node.role == "textbox" && node.name == "Password")
-        .unwrap();
+    let content = view.content.as_deref().unwrap();
+    let password = reference(content, "Password");
     assert!(matches!(
         host.act(
             &tab,
             BrowserAction::Type {
-                ref_id: password.ref_id.clone(),
+                ref_id: password,
                 text: "test credential".into(),
                 clear_first: true,
                 submit: false,
@@ -76,9 +75,9 @@ async fn real_chromium_round_trip() {
         .await,
         Err(BrowserError::HandoffRequired(_))
     ));
-    let button = view.a11y.into_iter().find(|node| node.role == "button").unwrap();
+    let button = reference(content, "Activate");
     let click = BrowserAction::Click {
-        ref_id: button.ref_id,
+        ref_id: button,
         button: MouseButton::Left,
         click_count: 1,
     };
@@ -88,12 +87,14 @@ async fn real_chromium_round_trip() {
             &tab,
             ObserveRequest {
                 diag_cursor: Some(view.next_diag_cursor),
+                view: octoii_browser_core::ObserveView::Markdown,
                 ..ObserveRequest::default()
             },
         )
         .await
         .unwrap();
-    assert!(updated.text.unwrap().contains("Clicked"));
+    assert!(updated.content.unwrap().contains("Clicked"));
+    host.observe(&tab, ObserveRequest::default()).await.unwrap();
     assert!(matches!(host.act(&tab, click).await, Err(BrowserError::StaleElementRef)));
     verify_eval_approval(&host, &tab).await;
     assert!(
@@ -107,9 +108,9 @@ async fn real_chromium_round_trip() {
         .is_err()
     );
     assert!(timeout(Duration::from_millis(250), denied.accept()).await.is_err());
-    assert_eq!(host.list().await.unwrap(), vec![tab.clone()]);
+    assert_eq!(host.list(None).await.unwrap(), vec![tab.clone()]);
     host.close(&tab).await.unwrap();
-    assert_eq!(host.list().await.unwrap(), Vec::new());
+    assert_eq!(host.list(None).await.unwrap(), Vec::new());
     host.shutdown().await;
     server.abort();
 }
@@ -158,4 +159,14 @@ async fn serve(listener: TcpListener, denied_url: String) {
             let _ = stream.write_all(response.as_bytes()).await;
         });
     }
+}
+
+fn reference(content: &str, name: &str) -> String {
+    content
+        .lines()
+        .find_map(|line| {
+            let (reference, label) = line.trim_start().strip_prefix('[')?.split_once(']')?;
+            label.contains(name).then(|| reference.to_owned())
+        })
+        .expect("interactive fixture was not in the compact view")
 }

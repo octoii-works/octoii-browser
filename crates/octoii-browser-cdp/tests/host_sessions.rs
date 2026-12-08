@@ -3,8 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use octoii_browser_cdp::{HostBackend, HostOptions, UploadPolicy, discover_chromium};
 use octoii_browser_core::{
-    BrowserAction, BrowserBackend, BrowserError, BrowserLocation, MouseButton, ObserveRequest, OpenRequest, OriginPolicy, ProfileMode,
-    WaitCondition,
+    BrowserAction, BrowserBackend, BrowserError, BrowserLocation, MouseButton, ObserveRequest, ObserveView, OpenRequest, OriginPolicy,
+    ProfileMode, ScreenshotRequest, WaitCondition,
 };
 use sha1::{Digest as _, Sha1};
 use tokio::{
@@ -41,6 +41,7 @@ async fn real_chromium_preserves_browser_sessions_and_isolates_contexts() {
         viewport: None,
         label: None,
         idle_ttl_secs: None,
+        owner_session: None,
     };
     let ephemeral = HostBackend::with_binary(&binary, policy.clone(), options.clone()).unwrap();
     let first = ephemeral.open(request("/login")).await.unwrap();
@@ -53,21 +54,21 @@ async fn real_chromium_preserves_browser_sessions_and_isolates_contexts() {
         )
         .await
         .unwrap();
-    let view = ephemeral.observe(&first, ObserveRequest::default()).await.unwrap();
-    assert!(view.text.unwrap().contains("signed in"));
+    let view = ephemeral.observe(&first, body_request()).await.unwrap();
+    assert!(view.content.unwrap().contains("signed in"));
     assert!(!serde_json::to_string(&view.diagnostics).unwrap().contains("cookie-value"));
     let second = ephemeral.open(request("/session")).await.unwrap();
     assert!(
         ephemeral
-            .observe(&second, ObserveRequest::default())
+            .observe(&second, body_request())
             .await
             .unwrap()
-            .text
+            .content
             .unwrap()
             .contains("signed out")
     );
     let (stream, actions) = tokio::try_join!(ephemeral.open(request("/stream")), ephemeral.open(request("/actions"))).unwrap();
-    assert_eq!(ephemeral.list().await.unwrap().len(), 4);
+    assert_eq!(ephemeral.list(None).await.unwrap().len(), 4);
     for text in ["websocket-ok", "sse-ok"] {
         ephemeral
             .act(
@@ -93,8 +94,8 @@ async fn real_chromium_preserves_browser_sessions_and_isolates_contexts() {
     first.shutdown().await;
     let restarted = HostBackend::with_binary(&binary, policy, options).unwrap();
     let restored = restarted.open(request("/session")).await.unwrap();
-    let view = restarted.observe(&restored, ObserveRequest::default()).await.unwrap();
-    assert!(view.text.unwrap().contains("signed in"));
+    let view = restarted.observe(&restored, body_request()).await.unwrap();
+    assert!(view.content.unwrap().contains("signed in"));
     restarted.shutdown().await;
     server.abort();
 }
@@ -104,24 +105,20 @@ async fn exercise_artifacts(host: &HostBackend, tab: octoii_browser_core::Browse
         .observe(
             &tab,
             ObserveRequest {
-                include_screenshot: true,
-                annotate_screenshot: true,
+                screenshot: Some(ScreenshotRequest {
+                    annotate: true,
+                    format: octoii_browser_core::ScreenshotFormat::Png,
+                    ..ScreenshotRequest::default()
+                }),
                 ..ObserveRequest::default()
             },
         )
         .await
         .unwrap();
     assert_eq!(view.screenshot.unwrap().mime_type, "image/png");
-    let reference = |name| {
-        view.a11y
-            .iter()
-            .find(|node| node.name == name && node.interactive)
-            .unwrap()
-            .ref_id
-            .clone()
-    };
+    let body = view.content.as_deref().unwrap();
     let click = |name| BrowserAction::Click {
-        ref_id: reference(name),
+        ref_id: reference(body, name),
         button: MouseButton::Left,
         click_count: 1,
     };
@@ -134,8 +131,8 @@ async fn exercise_artifacts(host: &HostBackend, tab: octoii_browser_core::Browse
         Err(BrowserError::ElementObscured(_))
     ));
     let popup = host.act(&tab, click("Popup")).await.unwrap().spawned_handle.unwrap();
-    let observed = host.observe(&popup, ObserveRequest::default()).await.unwrap();
-    assert!(observed.text.unwrap().contains("popup body"));
+    let observed = host.observe(&popup, body_request()).await.unwrap();
+    assert!(observed.content.unwrap().contains("popup body"));
     let result = host
         .act(
             &tab,
@@ -154,7 +151,7 @@ async fn exercise_upload(host: &HostBackend, request: OpenRequest, file: &std::p
     let tab = host.open(request).await.unwrap();
     let view = host.observe(&tab, ObserveRequest::default()).await.unwrap();
     let upload = |label: &str| BrowserAction::Upload {
-        ref_id: view.a11y.iter().find(|node| node.name.contains(label)).unwrap().ref_id.clone(),
+        ref_id: reference(view.content.as_deref().unwrap(), label),
         paths: vec![file.display().to_string()],
     };
     assert!(matches!(
@@ -162,8 +159,8 @@ async fn exercise_upload(host: &HostBackend, request: OpenRequest, file: &std::p
         Err(BrowserError::HandoffRequired(_))
     ));
     host.act(&tab, upload("Upload fixture")).await.unwrap();
-    let view = host.observe(&tab, ObserveRequest::default()).await.unwrap();
-    assert!(view.text.unwrap().contains("approved.txt"));
+    let view = host.observe(&tab, body_request()).await.unwrap();
+    assert!(view.content.unwrap().contains("approved.txt"));
 }
 
 async fn fixture(site: TcpListener) {
@@ -244,5 +241,22 @@ async fn fixture(site: TcpListener) {
             );
             let _ = stream.write_all(response.as_bytes()).await;
         });
+    }
+}
+
+fn reference(content: &str, name: &str) -> String {
+    content
+        .lines()
+        .find_map(|line| {
+            let (reference, label) = line.trim_start().strip_prefix('[')?.split_once(']')?;
+            label.contains(name).then(|| reference.to_owned())
+        })
+        .expect("interactive fixture was not in the compact view")
+}
+
+fn body_request() -> ObserveRequest {
+    ObserveRequest {
+        view: ObserveView::Markdown,
+        ..ObserveRequest::default()
     }
 }

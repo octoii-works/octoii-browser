@@ -25,6 +25,7 @@ fn handle() -> BrowserHandle {
         location: BrowserLocation::Host,
         target_id: "tab".into(),
         created_at_ms: 1,
+        owner_session: None,
     }
 }
 
@@ -42,11 +43,12 @@ impl BrowserBackend for Fixture {
     }
 
     fn observe(&self, handle: &BrowserHandle, req: ObserveRequest) -> BackendReply<'_, PageView> {
-        let screenshot = req.include_screenshot.then(|| ScreenshotArtifact {
+        let screenshot = req.screenshot.map(|_| ScreenshotArtifact {
+            format: octoii_browser_core::ScreenshotFormat::Png,
             mime_type: "image/png".into(),
             width: 1,
             height: 1,
-            png_bytes: b"png".to_vec(),
+            image_bytes: b"png".to_vec(),
             blake3_hex: "digest".into(),
         });
         Box::pin(ready(Ok(PageView {
@@ -55,10 +57,10 @@ impl BrowserBackend for Fixture {
             title: "Fixture".into(),
             epoch: 1,
             viewport: octoii_browser_core::ViewportMetrics::default(),
-            text: Some("Sample".into()),
-            text_truncated: false,
-            a11y: Vec::new(),
-            a11y_truncated: false,
+            view: req.view,
+            content: Some("Sample".into()),
+            content_truncated: false,
+            diagnostics_truncated: false,
             screenshot,
             downloads: Vec::new(),
             diagnostics: DiagnosticsBatch::default(),
@@ -78,6 +80,9 @@ impl BrowserBackend for Fixture {
     fn request_handoff(&self, _: &BrowserHandle, req: HandoffRequest) -> BackendReply<'_, HandoffState> {
         Box::pin(ready(Ok(HandoffState::WaitingForHuman {
             handoff_id: "abc".into(),
+            handle_id: "test".into(),
+            origin: "https://example.com".into(),
+            expires_at_ms: None,
             reason: req.reason,
             instructions: req.instructions,
             started_at_ms: 1,
@@ -96,7 +101,7 @@ impl BrowserBackend for Fixture {
         Box::pin(ready(Ok(())))
     }
 
-    fn list(&self) -> BackendReply<'_, Vec<BrowserHandle>> {
+    fn list<'a>(&'a self, _owner: Option<&'a str>) -> BackendReply<'a, Vec<BrowserHandle>> {
         let handles = if self.open.load(Ordering::Relaxed) {
             vec![handle()]
         } else {
@@ -158,11 +163,7 @@ async fn mcp_stdio_lists_and_calls_all_browser_tools() {
     let tools = client.request("tools/list", json!({})).await;
     assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
     assert_eq!(tools["result"]["tools"][2]["inputSchema"]["type"], "object");
-    assert!(
-        tools["result"]["tools"][1]["inputSchema"]
-            .to_string()
-            .contains("annotate_screenshot")
-    );
+    assert!(tools["result"]["tools"][1]["inputSchema"].to_string().contains("ScreenshotRequest"));
     assert!(tools["result"]["tools"][2]["inputSchema"].to_string().contains("WaitCondition"));
 
     let opened = client.call("browser.open", json!({"url":"https://example.com"})).await;
@@ -182,11 +183,11 @@ async fn mcp_stdio_lists_and_calls_all_browser_tools() {
 
 async fn check_tab(client: &mut Client) {
     let observed = client
-        .call("browser.observe", json!({"handle":handle(),"request":{"include_screenshot":true}}))
+        .call("browser.observe", json!({"handle":handle(),"request":{"screenshot":{}}}))
         .await;
     assert_eq!(observed["content"][1], json!({"type":"image","data":"cG5n","mimeType":"image/png"}));
     assert_eq!(observed["structuredContent"]["screenshot"]["width"], 1);
-    assert!(observed["structuredContent"]["screenshot"].get("png_bytes").is_none());
+    assert!(observed["structuredContent"]["screenshot"].get("image_bytes").is_none());
     let error = client
         .call("browser.act", json!({"handle":handle(),"action":{"kind":"back"}}))
         .await;

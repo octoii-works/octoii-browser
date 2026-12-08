@@ -12,7 +12,7 @@ use std::{
 use octoii_browser_cdp::{CdpPage, CdpTransport, UploadPolicy};
 use octoii_browser_core::{
     BoxFuture, BrowserAction, BrowserError, BrowserHandle, BrowserLocation, CdpMethodPolicy, DiagnosticsBatch, HandoffRequest,
-    HandoffResolution, HandoffState, ObserveRequest, OpenRequest, OriginMode, OriginPolicy, PageView, Sanitizer, Viewport,
+    HandoffResolution, HandoffState, ObserveRequest, OpenRequest, OriginMode, OriginPolicy, PageView, Sanitizer, SessionId, Viewport,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -403,16 +403,23 @@ impl Session {
             return Err(BrowserError::TabNotLeased);
         }
         let origin = self.checked_url(url, Scope::Tab(opener)).await?.origin();
-        let page = self.attach_agent(id, origin, None).await?;
+        let parent = self.page(opener)?;
+        let page = self.attach_agent(id, origin, parent.handle().owner_session.clone(), None).await?;
         self.leases.lock().expect("tab leases").record_child(opener, page.handle().clone())
     }
 
-    async fn attach_agent(self: &Arc<Self>, id: i64, origin: Origin, ttl: Option<u64>) -> Result<LeasedPage, BrowserError> {
-        let page = self
-            .leases
-            .lock()
-            .expect("tab leases")
-            .insert_agent(id, ttl, origin, self.transport(id), self.uploads.clone())?;
+    async fn attach_agent(
+        self: &Arc<Self>,
+        id: i64,
+        origin: Origin,
+        owner: Option<String>,
+        ttl: Option<u64>,
+    ) -> Result<LeasedPage, BrowserError> {
+        let page =
+            self.leases
+                .lock()
+                .expect("tab leases")
+                .insert_agent(id, ttl, owner, origin, self.transport(id), self.uploads.clone())?;
         self.finish_attach(id, &page, None).await?;
         Ok(page)
     }
@@ -483,8 +490,11 @@ impl Session {
         }
         match method {
             BridgeMethod::List => {
-                let _: Empty = decode(params)?;
-                encode(self.leases.lock().expect("tab leases").list())
+                let ListParams { owner_session } = decode(params)?;
+                if let Some(owner) = owner_session.as_deref() {
+                    SessionId::validate(owner)?;
+                }
+                encode(self.leases.lock().expect("tab leases").list(owner_session.as_deref()))
             }
             BridgeMethod::Open => self.open(decode(params)?).await,
             BridgeMethod::HandoffWait => self.wait(decode(params)?).await,
@@ -516,6 +526,10 @@ impl Session {
         let origin = expected.origin();
         request.url = expected.as_str().into();
         request.label = request.label.map(|label| Sanitizer::sanitize_text(&label, 256).0);
+        let owner = request.owner_session.clone();
+        if let Some(owner) = &owner {
+            SessionId::validate(owner)?;
+        }
         let ttl = request.idle_ttl_secs;
         let viewport = request.viewport;
         let opened: OpenedTab = decode(
@@ -534,11 +548,11 @@ impl Session {
             return Err(BrowserError::PolicyDenied("new tab failed to acquire a lease".into()));
         }
         let id = opened.tab_id;
-        let page = self
-            .leases
-            .lock()
-            .expect("tab leases")
-            .insert_agent(id, ttl, origin, self.transport(id), self.uploads.clone())?;
+        let page =
+            self.leases
+                .lock()
+                .expect("tab leases")
+                .insert_agent(id, ttl, owner, origin, self.transport(id), self.uploads.clone())?;
         self.finish_attach(id, &page, viewport).await?;
         encode(page.handle())
     }
@@ -638,7 +652,9 @@ impl Session {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Empty {}
+struct ListParams {
+    owner_session: Option<String>,
+}
 
 struct Pending<'a> {
     id: u64,
@@ -687,10 +703,10 @@ fn blank_view(handle: BrowserHandle, state: HandoffState) -> PageView {
         title: String::new(),
         epoch: 0,
         viewport: octoii_browser_core::ViewportMetrics::default(),
-        text: None,
-        text_truncated: false,
-        a11y: Vec::new(),
-        a11y_truncated: false,
+        view: octoii_browser_core::ObserveView::Minimal,
+        content: None,
+        content_truncated: false,
+        diagnostics_truncated: false,
         screenshot: None,
         downloads: Vec::new(),
         diagnostics: DiagnosticsBatch::default(),

@@ -96,12 +96,20 @@ impl TabLeaseTable {
         &mut self,
         tab_id: i64,
         ttl: Option<u64>,
+        owner_session: Option<String>,
         origin: Origin,
         transport: NativeTabTransport,
         uploads: UploadPolicy,
     ) -> Result<Arc<CdpPage<NativeTabTransport>>, BrowserError> {
         let idle_ttl = ttl.map_or(DEFAULT_IDLE, |ttl| Duration::from_secs(ttl.clamp(1, 86_400)));
-        self.insert(tab_id, TabLeaseKind::AgentOwned { idle_ttl }, origin, transport, uploads)
+        self.insert(
+            tab_id,
+            TabLeaseKind::AgentOwned { idle_ttl },
+            owner_session,
+            origin,
+            transport,
+            uploads,
+        )
     }
 
     pub(crate) fn insert_lent(
@@ -111,13 +119,14 @@ impl TabLeaseTable {
         transport: NativeTabTransport,
         uploads: UploadPolicy,
     ) -> Result<Arc<CdpPage<NativeTabTransport>>, BrowserError> {
-        self.insert(tab_id, TabLeaseKind::UserLent, origin, transport, uploads)
+        self.insert(tab_id, TabLeaseKind::UserLent, None, origin, transport, uploads)
     }
 
     fn insert(
         &mut self,
         tab_id: i64,
         kind: TabLeaseKind,
+        owner_session: Option<String>,
         origin: Origin,
         transport: NativeTabTransport,
         uploads: UploadPolicy,
@@ -130,6 +139,7 @@ impl TabLeaseTable {
             location: BrowserLocation::UserBrowser,
             target_id: tab_id.to_string(),
             created_at_ms: now_ms(),
+            owner_session,
         };
         let page = Arc::new(CdpPage::new(handle, transport, PageScope::Leased(origin.clone()), uploads));
         self.by_tab.insert(
@@ -151,11 +161,13 @@ impl TabLeaseTable {
 
     pub(crate) fn get(&self, handle: &BrowserHandle) -> Result<(i64, &TabLease), BrowserError> {
         let id = handle.target_id.parse().map_err(|_| BrowserError::TabNotLeased)?;
-        let lease = self
-            .by_tab
-            .get(&id)
-            .filter(|lease| lease.ready && lease.handle() == handle)
-            .ok_or(BrowserError::TabNotLeased)?;
+        let lease = self.by_tab.get(&id).filter(|lease| lease.ready).ok_or(BrowserError::TabNotLeased)?;
+        if lease.handle().owner_session != handle.owner_session {
+            return Err(BrowserError::PolicyDenied("tab belongs to another session".into()));
+        }
+        if lease.handle() != handle {
+            return Err(BrowserError::TabNotLeased);
+        }
         Ok((id, lease))
     }
 
@@ -169,11 +181,17 @@ impl TabLeaseTable {
         }
     }
 
-    pub(crate) fn list(&self) -> Vec<BrowserHandle> {
+    pub(crate) fn list(&self, owner_session: Option<&str>) -> Vec<BrowserHandle> {
         let mut handles: Vec<_> = self
             .by_tab
             .values()
             .filter(|lease| lease.ready)
+            .filter(|lease| {
+                owner_session.is_none_or(|owner| {
+                    lease.handle().owner_session.as_deref() == Some(owner)
+                        || matches!(lease.kind, TabLeaseKind::UserLent) && lease.handle().owner_session.is_none()
+                })
+            })
             .map(|lease| lease.handle().clone())
             .collect();
         handles.sort_unstable_by(|left, right| left.id.cmp(&right.id));
@@ -192,6 +210,9 @@ impl TabLeaseTable {
         };
         let state = HandoffState::WaitingForHuman {
             handoff_id: nonce()?,
+            handle_id: lease.handle().id.clone(),
+            origin: lease.origin.ascii_serialization(),
+            expires_at_ms: Some(now_ms().saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))),
             reason,
             instructions: Sanitizer::sanitize_text(&request.instructions, 2_048).0,
             started_at_ms: now_ms(),

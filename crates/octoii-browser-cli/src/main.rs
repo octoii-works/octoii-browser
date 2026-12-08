@@ -268,6 +268,7 @@ async fn direct(backend: BridgeClient, command: Command, json: bool) -> CliResul
                 viewport,
                 label,
                 idle_ttl_secs,
+                owner_session: None,
             };
             print(backend.open(request).await?, json)
         }
@@ -304,7 +305,7 @@ async fn direct(backend: BridgeClient, command: Command, json: bool) -> CliResul
             backend.close(&handle).await?;
             print(json!({"closed":true}), json)
         }
-        Command::List => print(backend.list().await?, json),
+        Command::List => print(backend.list(None).await?, json),
         _ => unreachable!("standalone commands are handled before direct tab requests"),
     }
 }
@@ -314,7 +315,7 @@ async fn lookup(backend: &BridgeClient, id: &str) -> Result<BrowserHandle, Brows
         return parse_json(id).map_err(|_| BrowserError::HandleNotFound);
     }
     backend
-        .list()
+        .list(None)
         .await?
         .into_iter()
         .find(|handle| handle.id == id)

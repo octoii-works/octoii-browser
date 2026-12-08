@@ -71,6 +71,9 @@ impl CdpMethodPolicy {
         "Network.loadingFailed",
     ];
 
+    pub const HANDOFF_SCREENCAST_METHODS: &[&str] = &["Page.startScreencast", "Page.stopScreencast", "Page.screencastFrameAck"];
+    pub const HANDOFF_SCREENCAST_EVENTS: &[&str] = &["Page.screencastFrame"];
+
     #[must_use]
     pub fn is_allowed_method(method: &str) -> bool {
         Self::METHODS.contains(&method)
@@ -111,6 +114,19 @@ mod tests {
             assert!(Policy::is_allowed_event(event));
             assert!(!Policy::EVENTS[..index].contains(event));
         }
+        assert!(
+            Policy::HANDOFF_SCREENCAST_METHODS
+                .iter()
+                .all(|method| !Policy::is_allowed_method(method)
+                    && !Policy::DENIED_METHODS.iter().any(|denied| denied
+                        .strip_suffix('*')
+                        .map_or(*denied == *method, |prefix| method.starts_with(prefix))))
+        );
+        assert!(
+            Policy::HANDOFF_SCREENCAST_EVENTS
+                .iter()
+                .all(|event| !Policy::is_allowed_event(event))
+        );
         assert!(!Policy::is_allowed_event("Network.requestWillBeSentExtraInfo"));
         assert!(!Policy::is_allowed_event("Network.responseReceivedExtraInfo"));
     }

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::eval_digest;
+use crate::{ScreenshotArtifact, ScreenshotRequest, eval_digest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +40,7 @@ pub struct BrowserHandle {
     pub location: BrowserLocation,
     pub target_id: String,
     pub created_at_ms: u64,
+    pub owner_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -72,7 +73,7 @@ impl Viewport {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewportMetrics {
     pub width: u32,
@@ -83,7 +84,7 @@ pub struct ViewportMetrics {
     pub scroll_height: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DownloadArtifact {
     pub filename: String,
@@ -101,47 +102,87 @@ pub struct OpenRequest {
     pub viewport: Option<Viewport>,
     pub label: Option<String>,
     pub idle_ttl_secs: Option<u64>,
+    pub owner_session: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ObserveView {
+    #[default]
+    Viewport,
+    FullPage,
+    Markdown,
+    Html,
+    Minimal,
+}
+
+impl ObserveView {
+    #[must_use]
+    pub const fn has_tree(self) -> bool {
+        matches!(self, Self::Viewport | Self::FullPage)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
-#[expect(clippy::struct_excessive_bools, reason = "wire fields are independent observations or options")]
 pub struct ObserveRequest {
-    pub include_text: bool,
-    pub include_a11y: bool,
-    pub include_screenshot: bool,
-    pub annotate_screenshot: bool,
+    pub view: ObserveView,
+    pub root_selector: Option<String>,
+    pub screenshot: Option<ScreenshotRequest>,
     pub diag_cursor: Option<u64>,
-    pub max_text_bytes: usize,
-    pub max_a11y_nodes: usize,
-    pub max_screenshot_bytes: usize,
+    pub max_content_bytes: usize,
+    pub max_nodes: usize,
 }
 
 impl Default for ObserveRequest {
     fn default() -> Self {
         Self {
-            include_text: true,
-            include_a11y: true,
-            include_screenshot: false,
-            annotate_screenshot: false,
+            view: ObserveView::default(),
+            root_selector: None,
+            screenshot: None,
             diag_cursor: None,
-            max_text_bytes: 32_768,
-            max_a11y_nodes: 250,
-            max_screenshot_bytes: 1_048_576,
+            max_content_bytes: 16_384,
+            max_nodes: 200,
         }
     }
 }
 
 impl ObserveRequest {
-    #[must_use]
-    pub fn bounded(self) -> Self {
-        Self {
-            max_text_bytes: self.max_text_bytes.min(256_000),
-            max_a11y_nodes: self.max_a11y_nodes.min(1_000),
-            max_screenshot_bytes: self.max_screenshot_bytes.min(4_194_304),
-            annotate_screenshot: self.include_screenshot && self.annotate_screenshot,
-            ..self
+    /// # Errors
+    /// Rejects a malformed root selector or screenshot format.
+    pub fn validate(&self) -> Result<(), BrowserError> {
+        if self
+            .root_selector
+            .as_ref()
+            .is_some_and(|selector| selector.trim().is_empty() || selector.len() > 512 || selector.chars().any(char::is_control))
+        {
+            return Err(BrowserError::PolicyDenied("invalid observation root selector".into()));
         }
+        self.screenshot.as_ref().map_or(Ok(()), |request| request.format.validate())
+    }
+
+    #[must_use]
+    pub fn bounded(mut self) -> Self {
+        self.max_content_bytes = self.max_content_bytes.min(128_000);
+        self.max_nodes = self.max_nodes.min(1_000);
+        if let Some(screenshot) = &mut self.screenshot {
+            screenshot.max_bytes = screenshot.max_bytes.min(4_194_304);
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SessionId;
+
+impl SessionId {
+    /// # Errors
+    /// Rejects empty or oversized identifiers and bytes outside the session alphabet.
+    pub fn validate(id: &str) -> Result<(), BrowserError> {
+        if id.is_empty() || id.len() > 64 || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte)) {
+            return Err(BrowserError::PolicyDenied("invalid owner session".into()));
+        }
+        Ok(())
     }
 }
 
@@ -158,10 +199,20 @@ pub struct A11yNode {
     pub disabled: bool,
     pub interactive: bool,
     pub in_viewport: bool,
+    pub rendered: bool,
+    pub checked: bool,
+    pub options: Option<SelectOptions>,
     pub parent_index: Option<usize>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectOptions {
+    pub labels: Vec<String>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DiagnosticsBatch {
     pub console: Vec<ConsoleEntry>,
@@ -169,7 +220,7 @@ pub struct DiagnosticsBatch {
     pub network: Vec<NetworkEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConsoleEntry {
     pub seq: u64,
@@ -178,7 +229,7 @@ pub struct ConsoleEntry {
     pub timestamp_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PageError {
     pub seq: u64,
@@ -187,7 +238,7 @@ pub struct PageError {
     pub timestamp_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkEntry {
     pub seq: u64,
@@ -199,93 +250,7 @@ pub struct NetworkEntry {
     pub timestamp_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "ScreenshotWire")]
-pub struct ScreenshotArtifact {
-    pub mime_type: String,
-    pub width: u32,
-    pub height: u32,
-    #[serde(with = "base64_bytes")]
-    pub png_bytes: Vec<u8>,
-    pub blake3_hex: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScreenshotWire {
-    mime_type: String,
-    width: u32,
-    height: u32,
-    #[serde(with = "base64_bytes")]
-    png_bytes: Vec<u8>,
-    blake3_hex: String,
-}
-
-impl TryFrom<ScreenshotWire> for ScreenshotArtifact {
-    type Error = BrowserError;
-
-    fn try_from(wire: ScreenshotWire) -> Result<Self, BrowserError> {
-        let screenshot = Self::from_png(wire.png_bytes, 4_194_304)?;
-        if screenshot.mime_type == wire.mime_type
-            && screenshot.width == wire.width
-            && screenshot.height == wire.height
-            && screenshot.blake3_hex == wire.blake3_hex
-        {
-            Ok(screenshot)
-        } else {
-            Err(BrowserError::Protocol("PNG screenshot metadata does not match its bytes".into()))
-        }
-    }
-}
-
-impl ScreenshotArtifact {
-    /// # Errors
-    /// Returns an error if the payload exceeds its budget or does not contain a valid PNG.
-    pub fn from_png(png_bytes: Vec<u8>, max_bytes: usize) -> Result<Self, BrowserError> {
-        if png_bytes.len() > max_bytes {
-            return Err(BrowserError::PayloadTooLarge);
-        }
-        let invalid = |_| BrowserError::Protocol("invalid PNG screenshot".into());
-        let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
-        let mut reader = decoder.read_info().map_err(invalid)?;
-        let (width, height) = reader.info().size();
-        if width > 8192 || height > 8192 {
-            return Err(BrowserError::PayloadTooLarge);
-        }
-        let output_size = reader
-            .output_buffer_size()
-            .filter(|size| *size <= 128 * 1024 * 1024)
-            .ok_or(BrowserError::PayloadTooLarge)?;
-        reader.next_frame(&mut vec![0; output_size]).map_err(invalid)?;
-        reader.finish().map_err(invalid)?;
-        Ok(Self {
-            mime_type: "image/png".into(),
-            width,
-            height,
-            blake3_hex: blake3::hash(&png_bytes).to_hex().to_string(),
-            png_bytes,
-        })
-    }
-}
-
-mod base64_bytes {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD.encode(bytes))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let encoded = String::deserialize(deserializer)?;
-        if encoded.len() > 4_194_304_usize.div_ceil(3) * 4 {
-            return Err(D::Error::custom("PNG screenshot exceeds its size limit"));
-        }
-        STANDARD.decode(encoded).map_err(D::Error::custom)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PageView {
     pub handle: BrowserHandle,
@@ -293,10 +258,10 @@ pub struct PageView {
     pub title: String,
     pub epoch: u64,
     pub viewport: ViewportMetrics,
-    pub text: Option<String>,
-    pub text_truncated: bool,
-    pub a11y: Vec<A11yNode>,
-    pub a11y_truncated: bool,
+    pub view: ObserveView,
+    pub content: Option<String>,
+    pub content_truncated: bool,
+    pub diagnostics_truncated: bool,
     pub screenshot: Option<ScreenshotArtifact>,
     pub downloads: Vec<DownloadArtifact>,
     pub diagnostics: DiagnosticsBatch,
@@ -433,7 +398,7 @@ impl BrowserAction {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ActionResult {
     pub value: Option<Value>,
@@ -461,12 +426,15 @@ pub struct HandoffRequest {
     pub timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HandoffState {
     Active,
     WaitingForHuman {
         handoff_id: String,
+        handle_id: String,
+        origin: String,
+        expires_at_ms: Option<u64>,
         reason: HandoffReason,
         instructions: String,
         started_at_ms: u64,
@@ -481,7 +449,7 @@ pub enum HandoffState {
     },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HandoffResolution {
     Continue,
@@ -507,6 +475,16 @@ pub enum BrowserError {
     HandoffRequired(HandoffReason),
     #[error("tab is waiting for the human")]
     HandoffPending,
+    #[error("handoff is not active")]
+    HandoffNotActive,
+    #[error("approval has expired or was already consumed")]
+    ApprovalExpiredOrReplayed,
+    #[error("page origin or relying party does not match")]
+    OriginOrRpMismatch,
+    #[error("site requires hardware passkey verification")]
+    PasskeyHardwareRequired,
+    #[error("observation root selector not found: {0}")]
+    SelectorNotFound(String),
     #[error("the human reclaimed the tab")]
     HandoffReclaimed,
     #[error("Eval approval digest does not match")]
@@ -528,19 +506,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn screenshot_wire_rejects_invalid_png_and_mismatched_metadata() {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        let encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
-        let artifact = ScreenshotArtifact::from_png(STANDARD.decode(encoded).unwrap(), 100).unwrap();
-        let mut wire = serde_json::to_value(artifact).unwrap();
-        assert!(serde_json::from_value::<ScreenshotArtifact>(wire.clone()).is_ok());
-        wire["width"] = serde_json::json!(2);
-        assert!(serde_json::from_value::<ScreenshotArtifact>(wire.clone()).is_err());
-        wire["png_bytes"] = serde_json::json!("bm90IGFuIGltYWdl");
-        assert!(serde_json::from_value::<ScreenshotArtifact>(wire).is_err());
-    }
-
-    #[test]
     fn profile_names_waits_and_screenshot_options_are_bounded() {
         assert!(ProfileMode::Ephemeral.validate().is_ok());
         assert!(ProfileMode::Named("team_work-2".into()).validate().is_ok());
@@ -554,11 +519,18 @@ mod tests {
         assert!(action(30_000, 30_000).validate().is_ok());
         assert!(action(0, 30_000).validate().is_err());
         assert!(action(1, 30_001).validate().is_err());
-        let observe = ObserveRequest {
-            annotate_screenshot: true,
+        let valid = ObserveRequest {
+            root_selector: Some("main".into()),
             ..ObserveRequest::default()
         };
-        assert!(!observe.bounded().annotate_screenshot);
+        assert!(valid.validate().is_ok());
+        let invalid = ObserveRequest {
+            root_selector: Some("main\n".into()),
+            ..valid
+        };
+        assert!(invalid.validate().is_err());
+        assert!(SessionId::validate("job:one-2").is_ok());
+        assert!(SessionId::validate("bad scope").is_err());
     }
 
     #[test]

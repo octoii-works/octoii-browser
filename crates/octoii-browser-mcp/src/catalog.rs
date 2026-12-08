@@ -27,6 +27,7 @@ struct Open {
     viewport: Option<Viewport>,
     label: Option<String>,
     idle_ttl_secs: Option<u64>,
+    owner_session: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -59,7 +60,9 @@ struct Close {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct List {}
+struct List {
+    owner_session: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Tool {
@@ -127,6 +130,7 @@ pub(crate) async fn call(backend: &dyn BrowserBackend, params: Value) -> Result<
                 viewport,
                 label,
                 idle_ttl_secs,
+                owner_session,
             } = decode(arguments)?;
             let location = location.unwrap_or_else(|| backend.location());
             if location == backend.location() {
@@ -137,6 +141,7 @@ pub(crate) async fn call(backend: &dyn BrowserBackend, params: Value) -> Result<
                         viewport,
                         label,
                         idle_ttl_secs,
+                        owner_session,
                     })
                     .await
                     .and_then(text)
@@ -166,8 +171,11 @@ pub(crate) async fn call(backend: &dyn BrowserBackend, params: Value) -> Result<
             backend.close(&handle).await.and_then(|()| text(json!({"closed":true})))
         }
         Tool::List => {
-            let _: List = decode(arguments)?;
-            backend.list().await.and_then(|handles| text(json!({"handles":handles})))
+            let List { owner_session } = decode(arguments)?;
+            backend
+                .list(owner_session.as_deref())
+                .await
+                .and_then(|handles| text(json!({"handles":handles})))
         }
     };
     Ok(output.unwrap_or_else(|error| tool_error(&error)))
@@ -201,7 +209,7 @@ fn observation(mut page: PageView) -> Result<Value, BrowserError> {
         });
         let mut output = text_value(value);
         let content = output["content"].as_array_mut().ok_or_else(format_error)?;
-        content.push(json!({"type":"image","data":STANDARD.encode(screenshot.png_bytes),"mimeType":"image/png"}));
+        content.push(json!({"type":"image","data":STANDARD.encode(screenshot.image_bytes),"mimeType":screenshot.mime_type}));
         Ok(output)
     } else {
         Ok(text_value(value))

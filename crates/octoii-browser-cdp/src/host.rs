@@ -10,7 +10,7 @@ use std::{
 
 use octoii_browser_core::{
     ActionResult, BoxFuture, BrowserAction, BrowserBackend, BrowserError, BrowserHandle, BrowserLocation, HandoffRequest, HandoffState,
-    ObserveRequest, OpenRequest, OriginPolicy, PageView, ProfileMode, Viewport,
+    ObserveRequest, OpenRequest, OriginPolicy, PageView, ProfileMode, SessionId, Viewport,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -87,6 +87,7 @@ pub(crate) struct HostTab {
 
 #[derive(Debug)]
 struct PendingOpen {
+    owner_session: Option<String>,
     context: Option<String>,
     viewport: Viewport,
     ready: oneshot::Sender<Result<Arc<HostTab>, BrowserError>>,
@@ -174,8 +175,14 @@ impl HostBackend {
         let process = self.pool.lock().await.clone().ok_or(BrowserError::HandleNotFound)?;
         let tab = process
             .tab(&handle.id)
-            .filter(|tab| tab.page.handle() == handle && tab.visible())
+            .filter(|tab| tab.visible())
             .ok_or(BrowserError::HandleNotFound)?;
+        if tab.page.handle().owner_session != handle.owner_session {
+            return Err(BrowserError::PolicyDenied("tab belongs to another session".into()));
+        }
+        if tab.page.handle() != handle {
+            return Err(BrowserError::HandleNotFound);
+        }
         process.touch();
         Ok((process, tab))
     }
@@ -261,7 +268,7 @@ impl HostProcess {
         Ok(())
     }
 
-    async fn create(&self, url: &str, viewport: Viewport) -> Result<BrowserHandle, BrowserError> {
+    async fn create(&self, url: &str, viewport: Viewport, owner_session: Option<String>) -> Result<BrowserHandle, BrowserError> {
         let context = if self.options.profile == ProfileMode::Ephemeral {
             let context = self
                 .pipe
@@ -271,7 +278,7 @@ impl HostProcess {
         } else {
             None
         };
-        let created = self.create_in_context(url, viewport, context.as_deref()).await;
+        let created = self.create_in_context(url, viewport, context.as_deref(), owner_session).await;
         if created.is_err()
             && let Some(context) = context.as_deref()
         {
@@ -280,8 +287,14 @@ impl HostProcess {
         created
     }
 
-    async fn create_in_context(&self, url: &str, viewport: Viewport, context: Option<&str>) -> Result<BrowserHandle, BrowserError> {
-        let tab = self.create_blank(viewport, context).await?;
+    async fn create_in_context(
+        &self,
+        url: &str,
+        viewport: Viewport,
+        context: Option<&str>,
+        owner_session: Option<String>,
+    ) -> Result<BrowserHandle, BrowserError> {
+        let tab = self.create_blank(viewport, context, owner_session).await?;
         if let Err(error) = tab.page.navigate(url).await {
             let _ = self.close_target(&tab.page.handle().id).await;
             return Err(error);
@@ -290,7 +303,12 @@ impl HostProcess {
         Ok(tab.page.handle().clone())
     }
 
-    async fn create_blank(&self, viewport: Viewport, context: Option<&str>) -> Result<Arc<HostTab>, BrowserError> {
+    async fn create_blank(
+        &self,
+        viewport: Viewport,
+        context: Option<&str>,
+        owner_session: Option<String>,
+    ) -> Result<Arc<HostTab>, BrowserError> {
         let mut params = json!({"url":"about:blank","background":true});
         if let Some(context) = context {
             self.download_behavior(Some(context)).await?;
@@ -306,6 +324,7 @@ impl HostProcess {
                 target.clone(),
                 PendingOpen {
                     context: context.map(str::to_owned),
+                    owner_session,
                     viewport,
                     ready,
                 },
@@ -328,6 +347,7 @@ impl HostProcess {
         &self,
         target: &AttachedTarget,
         context: Option<String>,
+        owner_session: Option<String>,
         viewport: Viewport,
     ) -> Result<Arc<HostTab>, BrowserError> {
         let tab = Arc::new(HostTab {
@@ -341,6 +361,7 @@ impl HostProcess {
                     location: BrowserLocation::Host,
                     target_id: target.id.clone(),
                     created_at_ms: now_ms(),
+                    owner_session,
                 },
                 PipeTransport {
                     session: target.session.clone(),
@@ -369,7 +390,9 @@ impl HostProcess {
     async fn complete_open(&self, target: AttachedTarget) {
         let open = self.opens.lock().await.remove(&target.id);
         if let Some(open) = open {
-            let result = self.initialize_attached(&target, open.context, open.viewport).await;
+            let result = self
+                .initialize_attached(&target, open.context, open.owner_session, open.viewport)
+                .await;
             if open.ready.send(result).is_ok() {
                 return;
             }
@@ -415,7 +438,12 @@ impl HostProcess {
             self.policy.check_url(&target.url)?;
         }
         let tab = self
-            .initialize_attached(target, parent.context.clone(), Viewport::default())
+            .initialize_attached(
+                target,
+                parent.context.clone(),
+                parent.page.handle().owner_session.clone(),
+                Viewport::default(),
+            )
             .await?;
         tab.wait_for_popup_navigation().await?;
         if tab.page.closed() || parent.page.closed() {
@@ -569,7 +597,10 @@ impl BrowserBackend for HostBackend {
             viewport.validate()?;
             let url = self.policy.check_url(&request.url)?;
             let process = self.connection().await?;
-            process.create(url.as_str(), viewport).await
+            if let Some(owner) = &request.owner_session {
+                SessionId::validate(owner)?;
+            }
+            process.create(url.as_str(), viewport, request.owner_session).await
         })
     }
 
@@ -618,8 +649,11 @@ impl BrowserBackend for HostBackend {
         })
     }
 
-    fn list(&self) -> BoxFuture<'_, Result<Vec<BrowserHandle>, BrowserError>> {
+    fn list<'a>(&'a self, owner_session: Option<&'a str>) -> BoxFuture<'a, Result<Vec<BrowserHandle>, BrowserError>> {
         Box::pin(async move {
+            if let Some(owner) = owner_session {
+                SessionId::validate(owner)?;
+            }
             let Some(process) = self.pool.lock().await.clone() else {
                 return Ok(Vec::new());
             };
@@ -628,7 +662,7 @@ impl BrowserBackend for HostBackend {
                 .lock()
                 .expect("Host tabs")
                 .values()
-                .filter(|tab| tab.visible())
+                .filter(|tab| tab.visible() && owner_session.is_none_or(|owner| tab.page.handle().owner_session.as_deref() == Some(owner)))
                 .map(|tab| tab.page.handle().clone())
                 .collect();
             handles.sort_unstable_by(|left, right| left.id.cmp(&right.id));
@@ -808,8 +842,8 @@ mod tests {
         )
         .unwrap();
         let process = host.connection().await.unwrap();
-        let opener = process.create_blank(Viewport::default(), None).await.unwrap();
-        assert_eq!(host.list().await.unwrap(), Vec::new());
+        let opener = process.create_blank(Viewport::default(), None, None).await.unwrap();
+        assert_eq!(host.list(None).await.unwrap(), Vec::new());
 
         // Use an inert opener so the first HTTP navigation has no cached proxy authentication.
         let url = format!("http://{address}/popup");
@@ -826,10 +860,19 @@ mod tests {
         .expect("the popup's first request should reach the fixture through the authenticated proxy");
 
         let popup = process.next_child(&opener.page.handle().id).await.unwrap();
-        let view = host.observe(&popup, ObserveRequest::default()).await.unwrap();
+        let view = host
+            .observe(
+                &popup,
+                ObserveRequest {
+                    view: octoii_browser_core::ObserveView::Markdown,
+                    ..ObserveRequest::default()
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(view.url, url);
-        assert_eq!(view.text.as_deref(), Some("popup body"));
-        assert_eq!(host.list().await.unwrap(), vec![popup]);
+        assert_eq!(view.content.as_deref(), Some("popup body"));
+        assert_eq!(host.list(None).await.unwrap(), vec![popup]);
         host.shutdown().await;
     }
 

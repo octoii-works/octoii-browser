@@ -4,7 +4,7 @@ use std::{
 };
 
 use futures_util::{StreamExt as _, stream};
-use octoii_browser_core::{A11yCandidate, A11yNode, BrowserError, ObserveRequest, Sanitizer, compress_a11y};
+use octoii_browser_core::{A11yCandidate, A11yNode, BrowserError, ObserveRequest, Sanitizer, SelectOptions, compress_a11y, render_compact};
 use serde_json::{Value, json};
 
 use crate::page::{CdpPage, CdpTransport, Document, ElementRef, runtime_result};
@@ -13,11 +13,14 @@ const SNAPSHOT_OBJECTS: &str = "octoii-snapshot";
 const RESOLVE_CONCURRENCY: usize = 16;
 
 pub(crate) const OBSERVE_PAGE: &str = r"
-    function(includeText) {
-        const root = document.scrollingElement;
-        return {title:document.title, text:includeText ? (document.body?.innerText ?? '').slice(0,256001) : null,
+    function(selector) {
+        let root;
+        try { root = selector ? document.querySelector(selector) : document.documentElement; } catch { return {missing:true}; }
+        globalThis.octoiiObservationRoot = root;
+        const scroll = document.scrollingElement;
+        return {title:document.title,missing:!root,
             viewport:{width:innerWidth,height:innerHeight,scroll_x:Math.round(scrollX),scroll_y:Math.round(scrollY),
-                scroll_width:root?.scrollWidth ?? innerWidth,scroll_height:root?.scrollHeight ?? innerHeight}};
+                scroll_width:scroll?.scrollWidth ?? innerWidth,scroll_height:scroll?.scrollHeight ?? innerHeight}};
     }
 ";
 
@@ -45,6 +48,12 @@ pub(crate) const ELEMENT_GEOMETRY: &str = r"
         const view = doc?.defaultView;
         const element = this.nodeType === 1 ? this : this.parentElement;
         if (!view || !element?.isConnected) return null;
+        const root = globalThis.octoiiObservationRoot;
+        if (root && root !== doc.documentElement) {
+            let current = element;
+            while (current && !root.contains(current)) current = current.getRootNode().host;
+            if (!current) return null;
+        }
         const r = element.getBoundingClientRect();
         let left = r.left, topEdge = r.top;
         let within = r.bottom > 0 && r.right > 0 && left < view.innerWidth && topEdge < view.innerHeight;
@@ -62,7 +71,10 @@ pub(crate) const ELEMENT_GEOMETRY: &str = r"
         const autocomplete = (element.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/);
         const sensitive = element.type === 'password' || autocomplete.some(word =>
             word === 'one-time-code' || word === 'current-password' || word === 'new-password' || word.startsWith('cc-'));
-        return {visible: shown && within, sensitive,
+        const options = element instanceof HTMLSelectElement ? {
+            labels: Array.from(element.options).slice(0,6).map(option=>option.label.slice(0,128)), count:element.options.length
+        } : null;
+        return {visible: shown && within, rendered:shown, sensitive, options,
             x:Math.round(left + r.width / 2), y:Math.round(topEdge + r.height / 2), left, top:topEdge, width:r.width,height:r.height};
     }
 ";
@@ -114,43 +126,43 @@ pub(crate) const OVERLAY: &str = r"
 ";
 
 pub(crate) struct Snapshot {
-    pub(crate) a11y: Vec<A11yNode>,
+    pub(crate) content: String,
     pub(crate) refs: HashMap<String, ElementRef>,
     pub(crate) truncated: bool,
     pub(crate) marks: Value,
 }
 
 impl<T: CdpTransport> CdpPage<T> {
-    pub(crate) async fn accessibility(&self, document: &Document, request: ObserveRequest) -> Result<Snapshot, BrowserError> {
+    pub(crate) async fn accessibility(&self, document: &Document, request: &ObserveRequest) -> Result<Snapshot, BrowserError> {
         let mut refs = HashMap::new();
-        if !request.include_a11y {
-            return Ok(Snapshot {
-                a11y: Vec::new(),
-                refs,
-                truncated: false,
-                marks: json!([]),
-            });
-        }
         let mut nodes = Vec::new();
-        self.frame_tree(document, &mut nodes, &mut refs).await?;
-        let (mut a11y, truncated) = compress_a11y(nodes, request.max_a11y_nodes);
+        self.frame_tree(document, &mut nodes, &mut refs, request).await?;
+        // Visibility must be measured before applying the observation budget.
+        let (mut nodes, _) = compress_a11y(nodes, usize::MAX);
+        let geometry = self.measure_nodes(&nodes, &refs).await;
         let mut marks = Vec::new();
-        let geometry = self.measure_nodes(&a11y, &refs).await;
-        for (node, geometry) in a11y.iter_mut().zip(geometry) {
-            node.in_viewport = geometry["visible"] == true;
-            if geometry["sensitive"] != false {
+        for (node, measured) in nodes.iter_mut().zip(&geometry) {
+            node.in_viewport = measured["visible"] == true;
+            node.rendered = measured["rendered"] == true || node.in_viewport;
+            if measured["sensitive"] != false {
                 node.value = None;
             }
-            if request.annotate_screenshot && node.interactive && node.in_viewport {
-                marks.push(json!({"ref_id":node.ref_id,"left":geometry["left"],"top":geometry["top"]}));
+            node.options = serde_json::from_value::<SelectOptions>(measured["options"].clone()).ok();
+        }
+        let tree = render_compact(&nodes, request.view, request.max_nodes, request.max_content_bytes);
+        let observed: HashSet<_> = tree.references.iter().map(String::as_str).collect();
+        refs.retain(|reference, _| observed.contains(reference.as_str()));
+        if request.screenshot.is_some_and(|shot| shot.annotate) {
+            for (node, measured) in nodes.iter().zip(&geometry) {
+                if node.in_viewport && observed.contains(node.ref_id.as_str()) {
+                    marks.push(json!({"ref_id":node.ref_id,"left":measured["left"],"top":measured["top"]}));
+                }
             }
         }
-        let observed: HashSet<_> = a11y.iter().map(|node| node.ref_id.as_str()).collect();
-        refs.retain(|reference, _| observed.contains(reference.as_str()));
         Ok(Snapshot {
-            a11y,
+            content: tree.content,
             refs,
-            truncated,
+            truncated: tree.truncated,
             marks: json!(marks),
         })
     }
@@ -218,10 +230,14 @@ impl<T: CdpTransport> CdpPage<T> {
         document: &Document,
         nodes: &mut Vec<A11yCandidate>,
         refs: &mut HashMap<String, ElementRef>,
+        request: &ObserveRequest,
     ) -> Result<(), BrowserError> {
         let tree = self.call("Page.getFrameTree", json!({})).await?;
         let frame_tree = &tree["frameTree"];
         self.append_frame(document, nodes, refs).await?;
+        if request.root_selector.is_some() {
+            return Ok(());
+        }
         let mut child_frames: Vec<_> = frame_tree["childFrames"].as_array().into_iter().flatten().collect();
         while let Some(tree) = child_frames.pop() {
             let Ok(child) = self.frame_document(&tree["frame"], document.epoch).await else {
@@ -299,6 +315,9 @@ fn candidate(entry: &Value, reference: String, indices: &HashMap<&str, usize>) -
             disabled,
             interactive,
             in_viewport: false,
+            rendered: false,
+            checked: property("checked"),
+            options: None,
             parent_index: entry["parentId"].as_str().and_then(|id| indices.get(id)).copied(),
         },
     }

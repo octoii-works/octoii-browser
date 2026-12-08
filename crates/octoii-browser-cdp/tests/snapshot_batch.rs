@@ -59,10 +59,9 @@ async fn many_nodes_use_one_geometry_call_and_one_cleanup_per_document() {
     let transport = Transport::default();
     let page = fixture(&transport);
     let view = page.observe(ObserveRequest::default()).await.unwrap();
-    assert_eq!(view.a11y.len(), NODES);
-    assert!(view.a11y.iter().all(|node| node.in_viewport));
-    assert!(view.a11y[0].value.is_none());
-    assert_eq!(view.a11y[1].value.as_deref(), Some("sample value"));
+    let content = view.content.as_deref().unwrap();
+    assert_eq!(content.lines().count(), NODES);
+    assert_eq!(content.lines().filter(|line| line.contains("sample value")).count(), NODES - 1);
     let calls = transport.0.lock().unwrap();
     for (command, count) in [
         ("DOM.resolveNode", NODES),
@@ -80,6 +79,7 @@ fn fixture(transport: &Transport) -> CdpPage<&Transport> {
         location: BrowserLocation::UserBrowser,
         target_id: "tab".into(),
         created_at_ms: 0,
+        owner_session: None,
     };
     let scope = PageScope::Leased(url::Url::parse(URL).unwrap().origin());
     CdpPage::new(handle, transport, scope, UploadPolicy::default())
@@ -90,7 +90,18 @@ async fn unresolved_hit_node_is_reported_as_an_obstruction() {
     let transport = Transport::default();
     let page = fixture(&transport);
     let view = page.observe(ObserveRequest::default()).await.unwrap();
-    let reference = view.a11y[0].ref_id.clone();
+    let reference = view
+        .content
+        .as_deref()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .split_once(']')
+        .unwrap()
+        .0
+        .trim_start_matches('[')
+        .to_owned();
     let result = page
         .act(BrowserAction::Click {
             ref_id: reference.clone(),
