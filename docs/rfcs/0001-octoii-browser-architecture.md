@@ -443,7 +443,9 @@ Active (debugger attached)
 
 ---
 
-## §8 远程无人值守与零知识凭据架构（Phase 2：R5–R6）
+## §8 远程无人值守与零知识凭据架构（Phase 2：已合并纳入 `v0.0.2` / [RFC-0002](0002-agent-os-interop.md)）
+
+> 本节规划的 `SecretFill`、`HandoffScreencast`、Agent 专用 Passkey 代理与 `AuditSink` 已与 Octoii Agent-OS 互通契约一并细化并纳入 [RFC-0002: `v0.0.2`](0002-agent-os-interop.md) 统一落地。
 
 为支持「人在外通过手机指挥本机 Agent 完成需登录/2FA/Passkey/CAPTCHA 流程的任务」，在 Phase 1 底座稳定后按以下零知识、显式审批架构演进，不破坏 §0 的任何安全红线：
 
