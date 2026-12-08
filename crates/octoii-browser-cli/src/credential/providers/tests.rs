@@ -107,22 +107,28 @@ async fn enforces_subprocess_io_and_time_limits() {
     assert!(matches!(encode_request(&request), Err(BrowserError::PayloadTooLarge)));
 
     let exact = executable(&dir, "/bin/dd if=/dev/zero bs=262144 count=1");
-    assert_eq!(run(Command::new(exact), None, PROCESS_TIMEOUT).await.unwrap().len(), MAX_BYTES);
+    assert_eq!(
+        run(Command::new(exact), None, None, PROCESS_TIMEOUT).await.unwrap().len(),
+        MAX_BYTES
+    );
     let extra = executable(&dir, "/bin/dd if=/dev/zero bs=262144 count=1\nprintf x");
     assert!(matches!(
-        run(Command::new(extra), None, PROCESS_TIMEOUT).await,
+        run(Command::new(extra), None, None, PROCESS_TIMEOUT).await,
         Err(BrowserError::PayloadTooLarge)
     ));
 
     let sleeping = executable(&dir, "exec /bin/sleep 60");
     let input = vec![0_u8; MAX_BYTES];
     assert!(matches!(
-        run(Command::new(sleeping), Some(&input), Duration::from_millis(50)).await,
+        run(Command::new(sleeping), None, Some(&input), Duration::from_millis(50)).await,
         Err(BrowserError::Timeout)
     ));
 
     let failed = executable(&dir, "printf 'stderr-canary' >&2\nprintf 'stdout-canary'\nexit 1");
-    let error = run(Command::new(failed), None, PROCESS_TIMEOUT).await.unwrap_err().to_string();
+    let error = run(Command::new(failed), None, None, PROCESS_TIMEOUT)
+        .await
+        .unwrap_err()
+        .to_string();
     assert_eq!(error, "browser backend unavailable: credential provider command failed");
 }
 
@@ -263,4 +269,27 @@ async fn one_password_uses_generated_totp_and_explicit_field_semantics() {
             .collect();
         assert_eq!(actual, expected);
     }
+}
+
+#[test]
+fn filtered_environment_forwards_scoped_one_password_vars_only_when_requested() {
+    let vars = [
+        ("PATH", "/usr/bin"),
+        ("OP_SERVICE_ACCOUNT_TOKEN", "ops-canary"),
+        ("OP_ACCOUNT", "team.1password.com"),
+        ("UNRELATED_SECRET", "must-not-leak"),
+    ];
+    let lookup = |name: &str| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| std::ffi::OsString::from(value))
+    };
+
+    let generic = filtered_environment(None, lookup);
+    assert_eq!(generic.len(), 1);
+    assert_eq!(generic[0].0, "PATH");
+
+    let op = filtered_environment(Some(one_password::OP_ENVIRONMENT), lookup);
+    let keys: Vec<_> = op.iter().map(|(key, _)| *key).collect();
+    assert_eq!(keys, vec!["PATH", "OP_ACCOUNT", "OP_SERVICE_ACCOUNT_TOKEN"]);
 }

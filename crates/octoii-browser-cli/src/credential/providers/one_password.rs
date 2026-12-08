@@ -9,6 +9,16 @@ use tokio::process::Command;
 
 use super::{PROCESS_TIMEOUT, account_hint, parse, run, sanitize_summary_text};
 
+pub(super) const OP_ENVIRONMENT: &[&str] = &[
+    "OP_ACCOUNT",
+    "OP_BIOMETRIC_UNLOCK_ENABLED",
+    "OP_CONFIG_DIR",
+    "OP_CONNECT_HOST",
+    "OP_CONNECT_TOKEN",
+    "OP_DEVICE",
+    "OP_SERVICE_ACCOUNT_TOKEN",
+];
+
 pub(super) struct OnePassword(pub(super) PathBuf);
 
 impl OnePassword {
@@ -19,7 +29,7 @@ impl OnePassword {
     async fn list_items(&self) -> Result<Vec<ItemOverview>, BrowserError> {
         let mut command = Command::new(&self.0);
         command.args(["item", "list", "--format=json"]);
-        let output = run(command, None, PROCESS_TIMEOUT).await?;
+        let output = run(command, Some(OP_ENVIRONMENT), None, PROCESS_TIMEOUT).await?;
         parse(&output)
     }
 }
@@ -63,7 +73,7 @@ impl CredentialProvider for OnePassword {
 
             let mut command = Command::new(&self.0);
             command.args(["item", "get", item_id, "--format=json", "--reveal"]);
-            let output = run(command, None, PROCESS_TIMEOUT).await?;
+            let output = run(command, Some(OP_ENVIRONMENT), None, PROCESS_TIMEOUT).await?;
             let item: ItemOverview = parse(&output)?;
             if item.id != item_id || !matches_origin(&item.urls, origin) {
                 return Err(BrowserError::OriginOrRpMismatch);

@@ -91,7 +91,7 @@ impl CommandSummary {
 impl CommandProvider {
     async fn request<T: DeserializeOwned>(&self, request: CommandRequest<'_>) -> Result<T, BrowserError> {
         let input = encode_request(&request)?;
-        let output = run(Command::new(&self.0), Some(&input), PROCESS_TIMEOUT).await?;
+        let output = run(Command::new(&self.0), None, Some(&input), PROCESS_TIMEOUT).await?;
         parse(&output)
     }
 }
@@ -170,23 +170,40 @@ fn encode_request(request: &CommandRequest<'_>) -> Result<Zeroizing<Vec<u8>>, Br
     Ok(input)
 }
 
-async fn run(mut command: Command, input: Option<&[u8]>, deadline: Duration) -> Result<Zeroizing<Vec<u8>>, BrowserError> {
-    // Pass only OS paths and desktop session settings needed by local providers.
-    const ENVIRONMENT: &[&str] = &[
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "TMPDIR",
-        "XDG_CONFIG_HOME",
-        "XDG_RUNTIME_DIR",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-    ];
+const BASE_ENVIRONMENT: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+];
+
+fn filtered_environment<'a>(
+    extra: Option<&'a [&'a str]>,
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'a str, std::ffi::OsString)> {
+    BASE_ENVIRONMENT
+        .iter()
+        .chain(extra.into_iter().flatten())
+        .filter_map(|&key| lookup(key).map(|value| (key, value)))
+        .collect()
+}
+
+async fn run(
+    mut command: Command,
+    extra_env: Option<&[&str]>,
+    input: Option<&[u8]>,
+    deadline: Duration,
+) -> Result<Zeroizing<Vec<u8>>, BrowserError> {
+    // Pass only OS paths, desktop session settings, and explicit provider-scoped auth variables.
     command
         .env_clear()
-        .envs(ENVIRONMENT.iter().filter_map(|key| env::var_os(key).map(|value| (*key, value))))
+        .envs(filtered_environment(extra_env, |key| env::var_os(key)))
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
